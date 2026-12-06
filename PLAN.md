@@ -1,0 +1,157 @@
+# dxsocket — plan
+
+Stages are ordered by dependency. Each stage ends with passing tests; reliability-related stages
+also with chaos tests.
+
+dxsocket is a general-purpose library for anyone replacing socket.io. Talkvio
+(`SOCKET_IO.usage.md`) is the first consumer and drives priorities, but nothing Talkvio-specific
+goes into the library.
+
+## Decisions so far
+
+| Topic | Decision |
+|---|---|
+| Language | Plain JavaScript, ESM, JSDoc + hand-written `.d.ts`, zero runtime dependencies |
+| Transports | WebSocket (main) + HTTP batches (fast start, requests during reconnect, long-poll fallback) |
+| Audience | General-purpose open library (npm `dxsocket`); Talkvio is the first consumer, not the target |
+| Namespaces | `io.of('/ns')` supported; one session = one namespace (a client socket per namespace has its own WebSocket); no multiplexing in v1 |
+| Scale | Single process first; adapter interface kept in mind for a cluster later |
+| Lost-session messages | Never-sent messages go to the new session; sent-but-unacked are dropped by default, opt-in resend |
+| Server `disconnect` | Fires only when the session ends; `suspend`/`resume` events for transport changes |
+| Rooms | socket.io semantics: chained `to()` = union, `except()` = exclusion, string keys |
+| Talkvio | Reference only: Talkvio will be patched during migration, so dxsocket follows socket.io/Talkvio only where that is the better design |
+| RPC | First-class: `FAIL` message (remote errors, fail-fast `NO_HANDLER`); server-level handlers `io.handle(name, async (socket, ...args) => result)` registered once, not per connection; client `socket.request(name, ...args)` → Promise (`emitWithAck` kept as alias). socket.io-style `on(name, (...args, cb))` still works |
+| Auth | Once per session (`HELLO.auth` → `io.use`, re-checked on resume), user kept in `socket.data`; no credentials in every request |
+| Large uploads | Not a library feature: app-level chunks over reliable messages (no retry logic needed — chunks survive reconnects) or a plain HTTP upload; keep `maxPayload` moderate to avoid head-of-line blocking |
+
+## Stage 0 — Specification ✅ (draft)
+
+- [x] `PROTOCOL.md` v1 draft: messages, sessions, reliability, WebSocket + HTTP transports.
+- [ ] Conformance vectors in `test/vectors/` (encoded messages, binary layouts, batches, resume
+      scenarios as scripted dialogues) — shared with C++/Java.
+
+## Stage 1 — Codec (`src/shared/`)
+
+- [x] Encode/decode messages: text form, binary form with `$bin` placeholders, structural
+      validation of every message type (`ProtocolError`).
+- [x] Broadcast fast path: shared tail + per-recipient `[2,<seq>,` prefix (`src/server/packet.js`).
+- [x] Unit tests (`test/codec.test.js`).
+- [ ] HTTP batch encode/decode (JSON array and binary records) — with stage 5.
+- [ ] Fuzz test for the decoder.
+
+## Stage 2 — WebSocket server (`src/server/ws/`)
+
+- [x] RFC 6455 upgrade on the `upgrade` event, subprotocol `dxsocket.1` required, `allowRequest`
+      hook (Origin checks etc.), foreign paths left to other listeners / destroyed after a timeout.
+- [x] Frame parser: masking, fragmentation, control frames, close handshake, UTF-8 validation,
+      `maxPayload`; word-at-a-time unmasking.
+- [x] Writer: small frames coalesced into one write, large ones via `cork`/`uncork`.
+- [x] Tests with Node's built-in `WebSocket` and raw TCP frames (`test/ws.test.js`).
+- [ ] Backpressure: react to `bufferedAmount` (slow readers) beyond the session buffer limits.
+- [ ] Browser smoke test (with stage 4).
+- [ ] (later) `permessage-deflate` via `node:zlib`.
+
+## Stage 3 — Server core (`src/server/`)
+
+- [x] `Session`: seq counters, outbound buffer with limits, cumulative acks (batched by one shared
+      timer), receive counter with duplicate dropping and gap detection, ACTIVE/IDLE/CLOSED,
+      heartbeats and expiry on one shared sweep timer, remembered close reasons.
+- [x] `HELLO` handling: create / create-with-client-sid (concurrent creates are serialized) /
+      resume / mismatch, replacing a half-open WebSocket (4001), retransmission after `WELCOME`.
+- [x] `Server`: `new Server(httpServer | port | opts, opts)`, `attach()`, `listen()`, `of(ns)`,
+      `use()`, `handle()`, `on('connection')`, `emit/to/in/except/volatile`, `fetchSockets`,
+      `socketsJoin/Leave`, `disconnectSockets`, `close()` (CLOSE code 1), `onError` option.
+- [x] `Socket`: `id`, `data`, `handshake` (fixed at creation), `conn` (current transport: address,
+      headers), `transport`, `connected`/`disconnected`, `on/off/once/onAny`, `emit` (with ack
+      callback), `timeout()`, `request()`/`emitWithAck`, `handle()`, `volatile`,
+      `join/leave/rooms`, `to/in/except/broadcast`, `disconnect()`; events `suspend`, `resume`,
+      `disconnecting`, `disconnect`.
+- [x] RPC: `io.handle(name, async (socket, ...args) => result)` / `socket.handle(...)`; return value →
+      `REPLY`, thrown `RemoteError` → `FAIL APP` with its message/data, any other error →
+      `FAIL INTERNAL` (reported via `onError`, no internals leak); unknown request → `FAIL NO_HANDLER`.
+- [x] Rooms: in-memory index per namespace; chained `to()` = union, `except()` = exclusion.
+- [x] Integration tests over real WebSockets with a raw protocol client (`test/server.test.js`).
+- [ ] `revalidateOnResume`: re-run middlewares with the fresh `HELLO.auth` on resume (`reason: "rejected"`).
+- [ ] Extract rooms into an adapter interface (prerequisite for the cluster).
+- [ ] `socket.use()` per-event middlewares; dynamic namespaces (`io.of(regex | fn)`).
+- [ ] `types/server.d.ts`.
+
+## Stage 4 — JS client, WebSocket part (`src/client/`)
+
+- [ ] `io(url?, opts)` → `Socket`; same API for browser and Node ≥ 22.
+- [ ] Client-generated `sid`/`token`, `create` handshake, resume, retransmission, ACK batching.
+- [ ] Emits before connect are queued (Talkvio P7).
+- [ ] Reconnection with backoff; liveness probe on `visibilitychange`, `online`, `pageshow`,
+      network change; immediate reconnect on probe failure.
+- [ ] `pagehide`: CLOSE when leaving for good, transport-only close for bfcache.
+- [ ] API: `connect/disconnect/connect_error` events, `connected`, `active`, `recovered`, `id`,
+      `transport`, `emit`, `request(name, ...args)` (timeout via `timeout(ms).request`) → Promise rejecting with
+      `RemoteError`/`TimeoutError`/`SessionLostError`, `timeout().emit`, `emitWithAck`,
+      `handle()`, `volatile`, `on/off/once/onAny`,
+      `connect()`, `disconnect()`; session-lost handling (§8.3) with an opt-in resend hook.
+- [ ] `types/client.d.ts`.
+
+## Stage 5 — HTTP transport
+
+- [ ] Server: `POST <path>?v=1`, batch parsing, `wait` hold rules, response with contiguous
+      outbound range and `more`, reorder window, `413`/`400`, CORS option.
+- [ ] Client: send emits over HTTP while the WebSocket is not open, same-tick batching, no message
+      in two concurrent requests, retransmission rules, long-poll fallback mode after repeated
+      WebSocket failures, `sendBeacon` CLOSE.
+- [ ] Switching HTTP → WebSocket without duplicates or losses.
+
+## Stage 6 — Reliability and performance
+
+- [ ] Chaos proxy (`test/chaos/`): kills, black-holes (half-open TCP) and delays connections;
+      asserts exactly-once in-order delivery of events/requests/replies in both directions.
+- [ ] Scenarios: tab frozen for minutes, network switch, server restart (explicit session loss),
+      buffer overflow, concurrent HTTP + WebSocket during start.
+- [ ] Benchmarks vs socket.io (`bench/`, own `package.json`): throughput, latency, broadcast to
+      10k sockets, memory per idle session.
+
+## Stage 7 — Release 0.x
+
+- [ ] `README.md` (quick start, API, guarantees, differences from socket.io), migration guide
+      from socket.io (API mapping table, semantic differences: server `disconnect`, `suspend/resume`,
+      `request()`/`FAIL`, sessions), examples (chat, RPC, mobile-friendly reconnect).
+- [ ] Packaging: `exports` for `dxsocket` (server) and `dxsocket/client`, browser-ready ESM build
+      plus a single-file IIFE for `<script>`, `.d.ts`, `LICENSE`, `CHANGELOG.md`.
+- [ ] CI (GitHub Actions): tests on supported Node versions, browser smoke test.
+- [ ] Publish to npm.
+
+## Stage 8 — Talkvio migration (first consumer)
+
+- [ ] Backend: `index.js` (server, RPC dispatcher → `io.handle` per `api/*.js` registered once,
+      chunks, `joinRoom`), `send.js`, `send.test.js`. During the transition run socket.io
+      (`/socket.io`) and dxsocket (`/dxsocket`) side by side on the same HTTP server; `send()`
+      emits through both.
+- [ ] Session state (`sessionStorage`, user) moves to `socket.data`; client/language/auth go into
+      `HELLO.auth` so the `talkvio` handshake RPC and per-request credentials become unnecessary for
+      new clients (kept for old ones during the transition).
+- [ ] Web: rewrite `App.js:97–476` keeping `TALKVIOAPI`, `TALKVIO_ON/OFF`, `isTalkvioWebsocket()`;
+      `TALKVIOAPI` → `socket.request()`; remove the heartbeat watchdog (built-in probe); on
+      `connect` with `recovered === false` after the first connect, re-sync state; simplify chunk
+      retry logic (chunks survive reconnects).
+- [ ] nginx: `location /dxsocket` in `talkvio.conf` and `talkvio-proxy.conf` (WebSocket upgrade +
+      plain POST); dev proxy in `scripts/start.js`.
+- [ ] Keep `socket.emit("talkvio", {})` on connection while old Android builds are alive.
+- [ ] Remove socket.io once old Android/desktop builds are gone.
+
+## Stage 9 — Native clients (general-purpose, Talkvio first)
+
+- [ ] C++: protocol core independent of the network/JSON library + Qt 6 adapter (`QWebSocket`,
+      `QJsonDocument`) first; liveness probe on system resume and network change. Then replace
+      `talkvio-desktop/src/SocketIoClient` keeping `emitEvent(name, payload[, ack])` /
+      `eventReceived`.
+- [ ] Java: protocol core + pluggable WebSocket (OkHttp adapter for Android, `java.net.http` for
+      plain JVM), JSON via `org.json`; probe on foreground / connectivity change. Then replace usage
+      in Talkvio's `TalkvioService` and `TalkvioFirebaseMessagingService`.
+- [ ] Separate repositories or subfolders (`clients/cpp`, `clients/java`) — to decide.
+- [ ] Both pass the conformance vectors and the chaos suite (the server side is the JS server).
+
+## Later
+
+- Cluster: adapter for cross-node broadcasts, shared session storage so a resume can land on any
+  node (or sticky routing by `sid`).
+- `permessage-deflate`, streaming HTTP responses, namespace multiplexing, broadcast with
+  aggregated replies.

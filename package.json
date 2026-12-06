@@ -1,0 +1,33 @@
+{
+  "name": "dxsocket",
+  "version": "0.0.1",
+  "description": "Realtime client/server library with a socket.io-compatible API, reliable exactly-once delivery across reconnects and zero dependencies",
+  "type": "module",
+  "license": "MIT",
+  "author": "Alexey Kasyanchuk",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./src/server/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "types",
+    "PROTOCOL.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "keywords": [
+    "websocket",
+    "realtime",
+    "socket.io",
+    "rpc",
+    "reconnect",
+    "session"
+  ]
+}
