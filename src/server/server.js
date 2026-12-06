@@ -391,6 +391,11 @@ export class Server {
     const prev = t.phase;
     t.phase = 'closed';
     if (prev === 'attached' && t.session) {
+      if (code === WsCode.TOO_BIG) {
+        // Resending the message after a resume would fail again forever (PROTOCOL.md §9).
+        t.session.terminate(null, 'message too large');
+        return;
+      }
       t.session.detach(t.ws, code === WsCode.ABNORMAL ? 'transport error' : 'transport close');
     }
   }

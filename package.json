@@ -10,6 +10,7 @@
   },
   "exports": {
     ".": "./src/server/index.js",
+    "./client": "./src/client/index.js",
     "./package.json": "./package.json"
   },
   "files": [

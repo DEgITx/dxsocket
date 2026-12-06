@@ -78,17 +78,27 @@ goes into the library.
 
 ## Stage 4 — JS client, WebSocket part (`src/client/`)
 
-- [ ] `io(url?, opts)` → `Socket`; same API for browser and Node ≥ 22.
-- [ ] Client-generated `sid`/`token`, `create` handshake, resume, retransmission, ACK batching.
-- [ ] Emits before connect are queued (Talkvio P7).
-- [ ] Reconnection with backoff; liveness probe on `visibilitychange`, `online`, `pageshow`,
-      network change; immediate reconnect on probe failure.
-- [ ] `pagehide`: CLOSE when leaving for good, transport-only close for bfcache.
-- [ ] API: `connect/disconnect/connect_error` events, `connected`, `active`, `recovered`, `id`,
-      `transport`, `emit`, `request(name, ...args)` (timeout via `timeout(ms).request`) → Promise rejecting with
-      `RemoteError`/`TimeoutError`/`SessionLostError`, `timeout().emit`, `emitWithAck`,
-      `handle()`, `volatile`, `on/off/once/onAny`,
-      `connect()`, `disconnect()`; session-lost handling (§8.3) with an opt-in resend hook.
+- [x] `io(url?, opts)` → `Socket` (`dxsocket/client`); URL path = namespace, `opts.path` = endpoint;
+      same code for browser and Node ≥ 22 (global `WebSocket`, overridable via `opts.WebSocket`).
+- [x] Client-generated `sid`/`token`, `create` handshake, resume, retransmission after WELCOME,
+      ACK batching, duplicate dropping, gap → immediate reconnect.
+- [x] Emits before connect / while disconnected are queued and delivered once, in order.
+- [x] Reconnection with jittered exponential backoff; heartbeat-timeout detection; `probe()`
+      (PING + `probeTimeout`), called automatically on `visibilitychange`, `online`, `pageshow`,
+      document `resume`, `navigator.connection` change; immediate reconnect when the probe fails.
+- [x] `pagehide`: CLOSE when leaving for good, transport-only close for bfcache, resume on `pageshow`.
+- [x] API: `connect/disconnect/connect_error` events, `connected`, `active`, `recovered`, `id`,
+      `transport`, `emit` (ack callback), `request()`/`emitWithAck` → Promise rejecting with
+      `RemoteError`/`TimeoutError`/`SessionLostError`/`RangeError`, `timeout()`, `handle()`,
+      `volatile`, `on/off/once/onAny`, `connect()`, `disconnect()`, `bufferedCount`.
+- [x] Session loss (§8.3): unsent messages re-sequenced into the new session; sent-but-unacked events
+      dropped and reported via `onDrop` (or resent with `resendUnacked`), their requests rejected.
+- [x] Messages over the server's `maxPayload` rejected at emit time (or at WELCOME if queued earlier);
+      the server terminates the session on an oversized frame, so a resend loop is impossible.
+- [x] End-to-end tests through a failure-injecting TCP proxy (`test/client.test.js`,
+      `test/helpers/proxy.js`) and a chaos test (`test/chaos.test.js`).
+- [ ] Manager-level socket.io events (`socket.io.on('reconnect_attempt')` etc.) — not planned unless needed.
+- [ ] Browser test run (with the release stage).
 - [ ] `types/client.d.ts`.
 
 ## Stage 5 — HTTP transport
@@ -102,8 +112,9 @@ goes into the library.
 
 ## Stage 6 — Reliability and performance
 
-- [ ] Chaos proxy (`test/chaos/`): kills, black-holes (half-open TCP) and delays connections;
-      asserts exactly-once in-order delivery of events/requests/replies in both directions.
+- [x] Chaos test (`test/chaos.test.js`): random kills, stalls (half-open TCP) and probes during
+      bidirectional event/request streams; asserts exactly-once in-order delivery and a single session.
+- [ ] Longer randomized chaos runs (minutes, many clients, broadcasts) outside the regular test suite.
 - [ ] Scenarios: tab frozen for minutes, network switch, server restart (explicit session loss),
       buffer overflow, concurrent HTTP + WebSocket during start.
 - [ ] Benchmarks vs socket.io (`bench/`, own `package.json`): throughput, latency, broadcast to
