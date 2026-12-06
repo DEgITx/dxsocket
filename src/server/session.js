@@ -1,6 +1,5 @@
 // Server side of a session (PROTOCOL.md §5, §6): sequence numbers, the outbound buffer,
-// acknowledgements, retransmission, heartbeats and expiry. Transport-agnostic except for the
-// attached WebSocket.
+// acknowledgements, retransmission, heartbeats and expiry, for both transports.
 
 import { CloseCode, FailCode, LostReason, T, WsCode } from '../shared/constants.js';
 import { RemoteError, SessionLostError, TimeoutError } from '../shared/errors.js';
@@ -18,6 +17,11 @@ import { pack, packControl, prepare } from './packet.js';
  * @property {NodeJS.Timeout | null} timer
  */
 
+/** Out-of-order messages held from HTTP requests (PROTOCOL.md §3.3). */
+const MAX_HELD = 1000;
+/** Accepted client requests not answered yet that we keep track of (HTTP wait rule 1). */
+const MAX_UNANSWERED = 10000;
+
 export class Session {
   /** @type {import('./server.js').Server} */
   server;
@@ -32,8 +36,13 @@ export class Session {
 
   /** @type {WebSocketConnection | null} */
   ws = null;
-  /** @type {'active' | 'idle' | 'closed'} */
+  /**
+   * active: a transport is attached or HTTP was used recently; idle: unreachable, expiring.
+   * @type {'active' | 'idle' | 'closed'}
+   */
   state = 'idle';
+  /** CLOSE sent to the client when the session ended, if any. @type {[number, string] | null} */
+  closeInfo = null;
 
   /** Last seq we assigned to an outbound reliable message. */
   outSeq = 0;
@@ -46,10 +55,18 @@ export class Session {
   inSeq = 0;
   /** Accepted messages not yet acknowledged to the client. */
   #unacked = 0;
+  /** @type {Map<number, unknown[]>} out-of-order messages received over HTTP */
+  #held = new Map();
+  /** @type {Set<number>} accepted client requests without an answer yet */
+  #unanswered = new Set();
 
   lastRecvAt = 0;
   lastPingAt = 0;
   lastActivityAt = 0;
+  #httpInFlight = 0;
+  #lastHttpAt = 0;
+  /** @type {Set<() => void>} HTTP requests waiting for something to send */
+  #httpWaiters = new Set();
 
   /** @type {Map<number, Pending>} */
   #pending = new Map();
@@ -81,7 +98,63 @@ export class Session {
     return this.#outBytes;
   }
 
-  // ---------------------------------------------------------------- transport
+  /** @returns {'websocket' | 'http' | null} */
+  get transport() {
+    if (this.ws) return 'websocket';
+    return this.state === 'active' ? 'http' : null;
+  }
+
+  /** Builds the WELCOME object. */
+  welcome(resumed, reason) {
+    const opts = this.server.opts;
+    const w = {
+      sid: this.sid,
+      token: this.token,
+      resumed,
+      ack: this.inSeq,
+      pingInterval: opts.pingInterval,
+      pingTimeout: opts.pingTimeout,
+      sessionTimeout: opts.sessionTimeout,
+      maxPayload: opts.maxPayload,
+    };
+    if (reason) w.reason = reason;
+    return w;
+  }
+
+  // ---------------------------------------------------------------- state
+
+  #reachable(now) {
+    if (this.ws || this.#httpInFlight > 0) return true;
+    const o = this.server.opts;
+    return this.#lastHttpAt > 0 && now - this.#lastHttpAt <= o.pingInterval + o.pingTimeout;
+  }
+
+  /**
+   * Moves between ACTIVE and IDLE and tells the application (`resume` / `suspend`).
+   * @param {string} [reason] suspend reason
+   */
+  #refreshState(reason = 'transport close') {
+    if (this.closed) return;
+    const now = Date.now();
+    const reachable = this.#reachable(now);
+    if (reachable && this.state === 'idle') {
+      this.state = 'active';
+      this.lastActivityAt = now;
+      this.socket._lifecycle('resume');
+    } else if (!reachable && this.state === 'active') {
+      this.state = 'idle';
+      this.lastActivityAt = now;
+      this.socket._lifecycle('suspend', reason);
+    }
+  }
+
+  /** Marks a brand-new session active without lifecycle events (before "connection"). */
+  activateNew() {
+    this.state = 'active';
+    this.lastActivityAt = Date.now();
+  }
+
+  // ---------------------------------------------------------------- WebSocket transport
 
   /**
    * Attaches a WebSocket, sends WELCOME and retransmits unacknowledged messages.
@@ -92,36 +165,20 @@ export class Session {
    */
   attach(ws, helloAck, resumed, reason) {
     const old = this.ws;
-    const wasIdle = this.state === 'idle';
     this.ws = ws;
-    this.state = 'active';
     if (old) old.close(WsCode.REPLACED, 'transport replaced');
     const now = Date.now();
     this.lastRecvAt = now;
     this.lastPingAt = now;
-    this.lastActivityAt = now;
     this.#onAck(helloAck);
-
-    const opts = this.server.opts;
-    const welcome = {
-      sid: this.sid,
-      token: this.token,
-      resumed,
-      ack: this.inSeq,
-      pingInterval: opts.pingInterval,
-      pingTimeout: opts.pingTimeout,
-      sessionTimeout: opts.sessionTimeout,
-      maxPayload: opts.maxPayload,
-    };
-    if (reason) welcome.reason = reason;
     this.#unacked = 0;
 
     ws.cork();
-    this.#write(packControl([T.WELCOME, welcome]));
+    this.#write(packControl([T.WELCOME, this.welcome(resumed, reason)]));
     for (let i = this.#outHead; i < this.#out.length; i++) this.#write(this.#out[i].pkt);
     ws.uncork();
 
-    if (resumed && wasIdle) this.socket._lifecycle('resume');
+    this.#refreshState();
   }
 
   /**
@@ -132,15 +189,75 @@ export class Session {
   detach(ws, reason) {
     if (this.ws !== ws) return;
     this.ws = null;
-    if (this.closed) return;
-    this.state = 'idle';
-    this.lastActivityAt = Date.now();
-    this.socket._lifecycle('suspend', reason);
+    this.#refreshState(reason);
   }
 
   /** @param {Packet} pkt */
   #write(pkt) {
     this.ws?.send(pkt.binary, pkt.parts, pkt.size);
+  }
+
+  // ---------------------------------------------------------------- HTTP transport
+
+  /** An HTTP request of this session started. */
+  httpBegin() {
+    this.#httpInFlight++;
+    this.#lastHttpAt = Date.now();
+    this.#refreshState();
+  }
+
+  /** An HTTP request of this session finished. */
+  httpEnd() {
+    this.#httpInFlight--;
+    this.#lastHttpAt = Date.now();
+    this.lastActivityAt = this.#lastHttpAt;
+  }
+
+  /**
+   * Whether a client request has been accepted and answered.
+   * @param {number} reqSeq
+   */
+  isAnswered(reqSeq) {
+    return reqSeq <= this.inSeq && !this.#unanswered.has(reqSeq);
+  }
+
+  /** Whether there are unacknowledged outbound messages with seq > `ack`. */
+  hasOutboundAfter(ack) {
+    return this.#out.length > this.#outHead && this.#out[this.#out.length - 1].seq > ack;
+  }
+
+  /**
+   * Contiguous unacknowledged outbound messages with seq > `ack`, up to `maxBytes`.
+   * @param {number} ack
+   * @param {number} maxBytes
+   * @returns {{ packets: Packet[], more: boolean }}
+   */
+  outboundAfter(ack, maxBytes) {
+    const packets = [];
+    let bytes = 0;
+    for (let i = this.#outHead; i < this.#out.length; i++) {
+      const { seq, pkt } = this.#out[i];
+      if (seq <= ack) continue;
+      if (packets.length > 0 && bytes + pkt.size > maxBytes) return { packets, more: true };
+      packets.push(pkt);
+      bytes += pkt.size;
+    }
+    return { packets, more: false };
+  }
+
+  /**
+   * Registers a callback run whenever something that may complete an HTTP wait happens.
+   * @param {() => void} fn
+   * @returns {() => void} unregister
+   */
+  onHttpProgress(fn) {
+    this.#httpWaiters.add(fn);
+    return () => this.#httpWaiters.delete(fn);
+  }
+
+  #notifyHttp() {
+    if (this.#httpWaiters.size === 0) return;
+    for (const fn of [...this.#httpWaiters]) fn();
   }
 
   // ---------------------------------------------------------------- sending
@@ -163,11 +280,12 @@ export class Session {
       return 0;
     }
     this.#write(pkt);
+    this.#notifyHttp();
     return seq;
   }
 
   /**
-   * Sends a volatile message if a transport can take it right now.
+   * Sends a volatile message if a WebSocket can take it right now.
    * @param {Prepared} prepared `[name, ...args]`
    * @returns {boolean}
    */
@@ -219,6 +337,7 @@ export class Session {
    */
   reply(reqSeq, args) {
     if (this.closed) return;
+    this.#unanswered.delete(reqSeq);
     let prepared;
     try {
       prepared = prepare([reqSeq, ...args], this.server.opts.maxPayload);
@@ -238,6 +357,7 @@ export class Session {
    */
   fail(reqSeq, failure) {
     if (this.closed) return;
+    this.#unanswered.delete(reqSeq);
     let prepared;
     try {
       prepared = prepare([reqSeq, failure], this.server.opts.maxPayload);
@@ -262,6 +382,27 @@ export class Session {
   receive(msg, ws) {
     if (this.ws !== ws || this.closed) return;
     this.lastRecvAt = Date.now();
+    this.#receive(msg, false);
+  }
+
+  /**
+   * Handles a message of an HTTP batch (after HELLO).
+   * @param {unknown[]} msg validated message
+   */
+  receiveHttp(msg) {
+    if (this.closed) return;
+    this.#receive(msg, true);
+  }
+
+  /**
+   * Processes the ack carried by HELLO.
+   * @param {number} ack
+   */
+  ackFromHello(ack) {
+    this.#onAck(ack);
+  }
+
+  #receive(msg, viaHttp) {
     const type = msg[0];
     switch (type) {
       case T.EVENT:
@@ -274,12 +415,24 @@ export class Session {
           return;
         }
         if (seq !== this.inSeq + 1) {
-          ws.close(WsCode.SEQ_GAP, 'sequence gap');
+          if (viaHttp) {
+            // Concurrent HTTP requests may arrive out of order; the client retransmits whatever
+            // is not acknowledged, so dropping beyond the window is safe.
+            if (this.#held.size < MAX_HELD) this.#held.set(seq, msg);
+          } else {
+            this.ws?.close(WsCode.SEQ_GAP, 'sequence gap');
+          }
           return;
         }
-        this.inSeq = seq;
-        this.#scheduleAck();
-        this.#dispatch(msg);
+        this.#accept(msg);
+        while (!this.closed && this.#held.size > 0) {
+          const next = this.#held.get(this.inSeq + 1);
+          if (!next) break;
+          this.#held.delete(this.inSeq + 1);
+          this.#accept(next);
+        }
+        for (const s of this.#held.keys()) if (s <= this.inSeq) this.#held.delete(s);
+        this.#notifyHttp();
         return;
       }
       case T.VOLATILE:
@@ -291,7 +444,7 @@ export class Session {
         return;
       case T.PING:
         this.#onAck(/** @type {number} */ (msg[1]));
-        if (!this.closed) {
+        if (!this.closed && !viaHttp) {
           this.#sendControl([T.PONG, this.inSeq]);
           this.#unacked = 0;
         }
@@ -309,16 +462,24 @@ export class Session {
     }
   }
 
-  /** @param {unknown[]} msg */
-  #dispatch(msg) {
+  /** @param {unknown[]} msg the next reliable message in sequence */
+  #accept(msg) {
+    this.inSeq = /** @type {number} */ (msg[1]);
+    this.#scheduleAck();
     const socket = this.socket;
     switch (msg[0]) {
       case T.EVENT:
         socket._onEvent(/** @type {string} */ (msg[2]), msg.slice(3));
         return;
-      case T.REQUEST:
-        socket._onRequest(/** @type {number} */ (msg[1]), /** @type {string} */ (msg[2]), msg.slice(3));
+      case T.REQUEST: {
+        const seq = /** @type {number} */ (msg[1]);
+        if (this.#unanswered.size >= MAX_UNANSWERED) {
+          this.#unanswered.delete(this.#unanswered.values().next().value);
+        }
+        this.#unanswered.add(seq);
+        socket._onRequest(seq, /** @type {string} */ (msg[2]), msg.slice(3));
         return;
+      }
       case T.REPLY:
         this.#answer(/** @type {number} */ (msg[2]), null, msg.slice(3));
         return;
@@ -368,6 +529,7 @@ export class Session {
   }
 
   #scheduleAck() {
+    if (!this.ws) return; // over HTTP the response's WELCOME.ack acknowledges
     if (++this.#unacked >= this.server.opts.ackThreshold) this.flushAck();
     else this.server._queueAck(this);
   }
@@ -398,7 +560,10 @@ export class Session {
         this.#unacked = 0;
         this.#sendControl([T.PING, this.inSeq]);
       }
-    } else if (now - this.lastActivityAt > opts.sessionTimeout) {
+      return;
+    }
+    this.#refreshState();
+    if (this.state === 'idle' && now - this.lastActivityAt > opts.sessionTimeout) {
       this.terminate(null, 'session timeout', LostReason.EXPIRED);
     }
   }
@@ -420,6 +585,7 @@ export class Session {
   terminate(code, reason, lostReason) {
     if (this.closed) return;
     this.state = 'closed';
+    if (code !== null) this.closeInfo = [code, reason];
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -432,6 +598,8 @@ export class Session {
     this.#out = [];
     this.#outHead = 0;
     this.#outBytes = 0;
+    this.#held.clear();
+    this.#unanswered.clear();
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const p of pending) {
@@ -444,5 +612,6 @@ export class Session {
     }
     this.server._forget(this, lostReason);
     this.socket._onClose(reason);
+    this.#notifyHttp();
   }
 }

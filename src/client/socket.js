@@ -1,8 +1,10 @@
 // dxsocket client (browser and Node ≥ 22). Web-standard APIs only.
-// Implements PROTOCOL.md §5.2, §6, §7, §8 over WebSocket.
+// Implements PROTOCOL.md §5.2, §6, §7, §8 over WebSocket and the HTTP transport (§3.3, §8.4).
 
 import { Emitter } from '../shared/emitter.js';
-import { byteLength, decode, encodeWithTail, prepareTail } from '../shared/codec.js';
+import {
+  byteLength, decode, decodeBatch, encodeBatch, encodeWithTail, prepareTail,
+} from '../shared/codec.js';
 import { CloseCode, FailCode, RESERVED_EVENTS, SUBPROTOCOL, T, WsCode } from '../shared/constants.js';
 import { RemoteError, SessionLostError, TimeoutError } from '../shared/errors.js';
 
@@ -13,14 +15,14 @@ const emitLocal = Emitter.prototype.emit;
  * @property {string} [path] server endpoint path, default "/dxsocket"
  * @property {unknown | (() => unknown | Promise<unknown>) | ((cb: (auth: unknown) => void) => void)} [auth]
  *   sent in HELLO.auth on every connection attempt; a function is called each time
- * @property {Record<string, string>} [query] extra query parameters of the WebSocket URL
+ * @property {Record<string, string>} [query] extra query parameters of the endpoint URL
  * @property {boolean} [autoConnect] connect immediately, default true
  * @property {boolean} [reconnection] default true
  * @property {number} [reconnectionAttempts] default Infinity
  * @property {number} [reconnectionDelay] base backoff delay, ms, default 1000
  * @property {number} [reconnectionDelayMax] ms, default 5000
  * @property {number} [randomizationFactor] backoff jitter 0..1, default 0.5
- * @property {number} [timeout] ms to get WELCOME on a new transport, default 20000
+ * @property {number} [timeout] ms to get WELCOME on a new WebSocket, default 20000
  * @property {number} [probeTimeout] ms to wait for any message after a liveness probe, default 3000
  * @property {number} [ackDelay] max ms before acknowledging received messages, default 200
  * @property {number} [ackThreshold] acknowledge at once after this many messages, default 64
@@ -30,6 +32,13 @@ const emitLocal = Emitter.prototype.emit;
  *   not acknowledged (at-least-once; may duplicate). Default false: they are dropped.
  * @property {(lost: { event: string, args: unknown[] }[]) => void} [onDrop] called with the events
  *   dropped after a session loss (dropped requests reject with SessionLostError instead)
+ * @property {boolean} [http] use the HTTP transport while the WebSocket is not open and as a
+ *   long-poll fallback, default true (needs `fetch`)
+ * @property {number} [httpWait] ms the server may hold an HTTP request that carries requests,
+ *   so their replies come back in the same response, default 10000
+ * @property {number} [pollAfter] consecutive failed WebSocket attempts before switching to long
+ *   polling (the WebSocket keeps being retried), default 3
+ * @property {boolean} [withCredentials] send cookies with cross-origin HTTP requests, default false
  * @property {boolean} [lifecycle] listen to page visibility/online/pageshow/pagehide events,
  *   default true (browsers only)
  * @property {typeof WebSocket} [WebSocket] WebSocket implementation, default globalThis.WebSocket
@@ -53,9 +62,27 @@ const DEFAULTS = {
   maxBufferedBytes: 64 * 1024 * 1024,
   resendUnacked: false,
   onDrop: undefined,
+  http: true,
+  httpWait: 10000,
+  pollAfter: 3,
+  withCredentials: false,
   lifecycle: true,
   WebSocket: undefined,
 };
+
+/** HTTP body limit assumed before the server told us its maxPayload. */
+const DEFAULT_HTTP_LIMIT = 1024 * 1024;
+/** Concurrent HTTP requests carrying messages. */
+const MAX_HTTP_IN_FLIGHT = 4;
+/** Delay before resending messages an HTTP response did not acknowledge. */
+const HTTP_RESEND_DELAY = 500;
+/**
+ * An HTTP request failing at the network level faster than this most likely never reached the
+ * server: its messages are not considered transmitted (PROTOCOL.md §8.3).
+ */
+const HTTP_FAST_FAIL = 1000;
+/** Statuses with which the server rejects a batch before processing it. */
+const REJECTED_STATUSES = new Set([400, 403, 405, 413, 503]);
 
 /** Generates a sid/token: 128 random bits, base64url (PROTOCOL.md §5.3). */
 function newId() {
@@ -73,6 +100,7 @@ function newId() {
  * @property {string | Uint8Array} data
  * @property {number} size
  * @property {boolean} sent transmitted at least once in the current session
+ * @property {boolean} inFlight carried by an HTTP request that has not completed
  * @property {string} [event]
  * @property {unknown[]} [args]
  */
@@ -84,10 +112,16 @@ function newId() {
  * @property {ReturnType<typeof setTimeout> | null} timer
  */
 
+/**
+ * @typedef {{ sid: string, token: string, resumed: boolean, reason?: string, ack: number,
+ *   pingInterval: number, pingTimeout: number, sessionTimeout: number, maxPayload: number,
+ *   more?: boolean }} Welcome
+ */
+
 export class Socket extends Emitter {
   /** Session id, set after the first WELCOME. @type {string | undefined} */
   id = undefined;
-  /** Whether a transport is open and the handshake is done. */
+  /** Whether the client is connected (WebSocket open, or long polling works). */
   connected = false;
   /** Whether the last `connect` restored the previous session (state on the server preserved). */
   recovered = false;
@@ -97,7 +131,10 @@ export class Socket extends Emitter {
   /** @type {Required<ClientOptions>} */
   #opts;
   #url;
+  #httpUrl;
   #active = false;
+  /** @type {'websocket' | 'http' | null} transport the `connected` state comes from */
+  #via = null;
 
   /** @type {WebSocket | null} */
   #ws = null;
@@ -109,7 +146,12 @@ export class Socket extends Emitter {
   /** @type {string | null} */
   #token = null;
   #create = true;
+  /** A WELCOME was received for the current sid. */
   #established = false;
+  /** A `connect` was emitted in the current session (for `recovered`). */
+  #connectedOnce = false;
+  /** Incremented whenever the session is reset; stale HTTP responses are ignored. */
+  #epoch = 0;
   #outSeq = 0;
   /** @type {OutEntry[]} */
   #out = [];
@@ -125,7 +167,7 @@ export class Socket extends Emitter {
   #pingTimeout = 20000;
   #maxPayload = Infinity;
 
-  // timers
+  // WebSocket timers
   #lastRecvAt = 0;
   /** @type {ReturnType<typeof setTimeout> | null} */
   #ackTimer = null;
@@ -138,8 +180,20 @@ export class Socket extends Emitter {
   /** @type {ReturnType<typeof setTimeout> | null} */
   #connectTimer = null;
   #attempts = 0;
+  #wsFailures = 0;
   #frozen = false;
   #listening = false;
+
+  // HTTP transport
+  #httpInFlight = 0;
+  /** @type {Set<AbortController>} */
+  #httpControllers = new Set();
+  #flushQueued = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  #httpRetryTimer = null;
+  #httpFailures = 0;
+  #pollMode = false;
+  #polling = false;
 
   // API state
   /** @type {Function[]} */
@@ -158,6 +212,10 @@ export class Socket extends Emitter {
     super();
     this.#opts = /** @type {Required<ClientOptions>} */ ({ ...DEFAULTS, ...opts });
     this.#url = url;
+    const u = new URL(url);
+    u.protocol = u.protocol === 'wss:' ? 'https:' : 'http:';
+    u.searchParams.set('v', '1');
+    this.#httpUrl = u.toString();
     this.nsp = nsp;
     if (this.#opts.autoConnect) this.connect();
   }
@@ -171,23 +229,27 @@ export class Socket extends Emitter {
     return !this.connected;
   }
 
-  /** @returns {'websocket' | null} */
+  /** @returns {'websocket' | 'http' | null} */
   get transport() {
-    return this.connected ? 'websocket' : null;
+    return this.#via;
   }
 
   // ---------------------------------------------------------------- connection
 
   /**
-   * Starts connecting (no-op when already active).
+   * Starts connecting (no-op when already active). Messages emitted before are sent right away
+   * over HTTP while the WebSocket is being established.
    * @returns {this}
    */
   connect() {
     if (this.#active) return this;
     this.#active = true;
     this.#attempts = 0;
+    this.#wsFailures = 0;
     this.#listen(true);
+    this.#ensureIds();
     this.#open();
+    this.#kickHttp();
     return this;
   }
 
@@ -204,6 +266,7 @@ export class Socket extends Emitter {
   disconnect() {
     const wasConnected = this.connected;
     if (this.#ws && this.#welcomed) this.#rawSend([T.CLOSE, CloseCode.NORMAL, '']);
+    else if (this.#sessionMayExist()) this.#sendCloseOverHttp(false);
     this.#active = false;
     this.#listen(false);
     this.#clearReconnect();
@@ -219,8 +282,8 @@ export class Socket extends Emitter {
   }
 
   /**
-   * Checks the connection now: if it is open, sends PING and reconnects immediately unless
-   * something arrives within `probeTimeout`; if it is down, reconnects immediately.
+   * Checks the connection now: if the WebSocket is open, sends PING and reconnects immediately
+   * unless something arrives within `probeTimeout`; if it is down, reconnects immediately.
    * Called automatically on page visibility/online/pageshow events; native wrappers can call it
    * when the app returns to the foreground or the network changes.
    */
@@ -229,6 +292,7 @@ export class Socket extends Emitter {
     if (!this.#ws) {
       this.#clearReconnect();
       this.#open();
+      this.#retryHttpNow();
       return;
     }
     if (!this.#welcomed || this.#probeTimer) return;
@@ -241,21 +305,25 @@ export class Socket extends Emitter {
     }, this.#opts.probeTimeout);
   }
 
+  #ensureIds() {
+    if (this.#sid) return;
+    this.#sid = newId();
+    this.#token = newId();
+    this.#create = true;
+  }
+
   #open() {
     this.#clearReconnect();
+    this.#ensureIds();
     const WS = this.#opts.WebSocket ?? globalThis.WebSocket;
-    if (!WS) throw new Error('dxsocket: no WebSocket implementation available');
-    if (!this.#sid) {
-      this.#sid = newId();
-      this.#token = newId();
-      this.#create = true;
-    }
     /** @type {WebSocket} */
     let ws;
     try {
+      if (!WS) throw new Error('no WebSocket implementation available');
       ws = new WS(this.#url, SUBPROTOCOL);
     } catch (err) {
-      this.#lifecycle('connect_error', err);
+      this.#onWsAttemptFailed();
+      if (!this.connected) this.#lifecycle('connect_error', err);
       this.#scheduleReconnect(false);
       return;
     }
@@ -284,12 +352,18 @@ export class Socket extends Emitter {
         return;
       }
       if (this.#ws !== ws || ws.readyState !== 1) return;
-      /** @type {Record<string, unknown>} */
-      const hello = { ns: this.nsp, sid: this.#sid, token: this.#token, ack: this.#inSeq };
-      if (this.#create) hello.create = true;
+      const hello = this.#hello();
       if (auth !== undefined) hello.auth = auth;
       ws.send(JSON.stringify([T.HELLO, hello]));
     };
+  }
+
+  /** @returns {Record<string, unknown>} */
+  #hello() {
+    /** @type {Record<string, unknown>} */
+    const hello = { ns: this.nsp, sid: this.#sid, token: this.#token, ack: this.#inSeq };
+    if (this.#create) hello.create = true;
+    return hello;
   }
 
   #resolveAuth() {
@@ -300,7 +374,7 @@ export class Socket extends Emitter {
   }
 
   /**
-   * Closes the current transport without waiting for the closing handshake.
+   * Closes the current WebSocket without waiting for the closing handshake.
    * @param {number} code
    */
   #dropTransport(code) {
@@ -326,23 +400,44 @@ export class Socket extends Emitter {
   }
 
   /**
-   * The transport is gone (closed, dead or failed): report and reconnect.
+   * The WebSocket is gone (closed, dead or failed): report, reconnect, and meanwhile send
+   * pending messages over HTTP.
    * @param {string} reason
    * @param {boolean} immediate reconnect without backoff
    */
   #transportLost(reason, immediate) {
-    const wasConnected = this.connected;
+    const wasWs = this.#via === 'websocket';
+    const wasWelcomed = this.#welcomed;
     this.#dropTransport(reason === 'ping timeout' ? WsCode.HEARTBEAT : WsCode.NORMAL);
-    this.connected = false;
-    if (wasConnected) this.#lifecycle('disconnect', reason);
-    else if (this.#active) this.#lifecycle('connect_error', new Error(`connection failed: ${reason}`));
-    if (this.#active) this.#scheduleReconnect(immediate || wasConnected && reason === 'transport replaced');
+    if (wasWs) {
+      this.#via = null;
+      this.connected = false;
+      this.#lifecycle('disconnect', reason);
+    } else if (!wasWelcomed) {
+      this.#onWsAttemptFailed();
+      if (this.#active && !this.connected) {
+        this.#lifecycle('connect_error', new Error(`connection failed: ${reason}`));
+      }
+    }
+    if (this.#active) {
+      this.#scheduleReconnect(immediate || (wasWs && reason === 'transport replaced'));
+      this.#kickHttp();
+    }
+  }
+
+  #onWsAttemptFailed() {
+    this.#wsFailures++;
+    if (this.#opts.http && !this.#pollMode && this.#wsFailures >= this.#opts.pollAfter) {
+      this.#pollMode = true;
+      this.#poll();
+    }
   }
 
   #scheduleReconnect(immediate) {
     this.#clearReconnect();
     if (!this.#active || this.#frozen) return;
     if (!this.#opts.reconnection || this.#attempts >= this.#opts.reconnectionAttempts) {
+      if (this.#pollMode) return; // long polling keeps the client connected
       this.#active = false;
       this.#listen(false);
       return;
@@ -364,7 +459,7 @@ export class Socket extends Emitter {
     this.#reconnectTimer = null;
   }
 
-  // ---------------------------------------------------------------- receiving
+  // ---------------------------------------------------------------- WebSocket receiving
 
   /** @param {string | ArrayBuffer} data */
   #onData(data) {
@@ -376,93 +471,34 @@ export class Socket extends Emitter {
       return;
     }
     this.#lastRecvAt = Date.now();
-    const type = msg[0];
     if (!this.#welcomed) {
-      if (type === T.WELCOME) this.#onWelcome(/** @type {any} */ (msg[1]));
-      else if (type === T.ERROR) this.#onError(/** @type {any} */ (msg[1]));
+      if (msg[0] === T.WELCOME) this.#onWsWelcome(/** @type {Welcome} */ (msg[1]));
+      else if (msg[0] === T.ERROR) this.#onError(/** @type {any} */ (msg[1]));
       else this.#transportLost('parse error', false);
       return;
     }
-    switch (type) {
-      case T.EVENT:
-      case T.REQUEST:
-      case T.REPLY:
-      case T.FAIL: {
-        const seq = /** @type {number} */ (msg[1]);
-        if (seq <= this.#inSeq) {
-          this.#scheduleAck();
-          return;
-        }
-        if (seq !== this.#inSeq + 1) {
-          this.#transportLost('sequence gap', true);
-          return;
-        }
-        this.#inSeq = seq;
-        this.#scheduleAck();
-        this.#dispatch(msg);
-        return;
-      }
-      case T.VOLATILE:
-        this.#onEvent(/** @type {string} */ (msg[1]), msg.slice(2));
-        return;
-      case T.ACK:
-      case T.PONG:
-        this.#onAck(/** @type {number} */ (msg[1]));
-        return;
-      case T.PING:
-        this.#onAck(/** @type {number} */ (msg[1]));
-        if (this.#ws) {
-          this.#rawSend([T.PONG, this.#inSeq]);
-          this.#unacked = 0;
-        }
-        return;
-      case T.CLOSE:
-        this.#onClose(/** @type {number} */ (msg[1]), /** @type {string} */ (msg[2]));
-        return;
-      default:
-        this.#transportLost('parse error', false);
-    }
+    this.#onSessionMessage(msg, false);
   }
 
-  /**
-   * @param {{ sid: string, token: string, resumed: boolean, reason?: string, ack: number,
-   *   pingInterval: number, pingTimeout: number, sessionTimeout: number, maxPayload: number }} w
-   */
-  #onWelcome(w) {
-    if (typeof w.sid !== 'string' || typeof w.token !== 'string' || !Number.isInteger(w.ack)) {
+  /** @param {Welcome} w */
+  #onWsWelcome(w) {
+    const r = this.#applyWelcome(w);
+    if (!r) {
       this.#transportLost('parse error', false);
       return;
     }
-    const restored = this.#established && w.sid === this.#sid && w.resumed === true;
-    if (!restored && (this.#established || w.sid !== this.#sid)) this.#resetSession();
-    if (w.ack > this.#outSeq) {
-      this.#transportLost('parse error', false);
-      return;
-    }
-    this.#sid = w.sid;
-    this.#token = w.token;
-    this.#create = false;
-    if (w.pingInterval > 0) this.#pingInterval = w.pingInterval;
-    if (w.pingTimeout > 0) this.#pingTimeout = w.pingTimeout;
-    if (w.maxPayload > 0) this.#maxPayload = w.maxPayload;
     if (this.#connectTimer) clearTimeout(this.#connectTimer);
     this.#connectTimer = null;
-
-    this.#onAck(w.ack);
-    // Re-sequencing is only safe while nothing of the session reached the server.
-    if (!restored) this.#dropOversized();
     this.#welcomed = true;
+    // retransmit everything unacknowledged, including what is still in flight over HTTP
     for (let i = this.#outHead; i < this.#out.length; i++) {
       const e = this.#out[i];
       this.#ws?.send(e.data);
       e.sent = true;
     }
-
-    this.recovered = restored;
-    this.#established = true;
     this.#attempts = 0;
-    this.id = w.sid;
-    this.connected = true;
+    this.#wsFailures = 0;
+    this.#pollMode = false;
     this.#lastRecvAt = Date.now();
     const period = Math.max(10, Math.min(1000, (this.#pingInterval + this.#pingTimeout) >> 2));
     this.#liveTimer = setInterval(() => {
@@ -470,17 +506,66 @@ export class Socket extends Emitter {
         this.#transportLost('ping timeout', true);
       }
     }, period);
+    this.#setConnected('websocket', r.restored);
+  }
+
+  /**
+   * Enters the connected state (or switches its transport).
+   * @param {'websocket' | 'http'} via
+   * @param {boolean} restored the session existed before this WELCOME
+   */
+  #setConnected(via, restored) {
+    const was = this.connected;
+    this.#via = via;
+    this.connected = true;
+    this.id = /** @type {string} */ (this.#sid);
+    if (was) return;
+    this.recovered = restored && this.#connectedOnce;
+    this.#connectedOnce = true;
     this.#lifecycle('connect');
+  }
+
+  /**
+   * Session-level part of WELCOME, for both transports. A different sid than ours means the
+   * session was lost (or, before the first WELCOME, that the server rejected our ids).
+   * `resumed: false` with our sid is the response of the request that created the session,
+   * possibly arriving after another transport already attached: not a loss.
+   * @param {Welcome} w
+   * @returns {{ restored: boolean } | null} null when WELCOME is invalid
+   */
+  #applyWelcome(w) {
+    if (typeof w?.sid !== 'string' || typeof w.token !== 'string' || !Number.isInteger(w.ack)) {
+      return null;
+    }
+    const restored = this.#established && w.sid === this.#sid;
+    if (w.sid !== this.#sid) this.#resetSession();
+    if (w.ack > this.#outSeq) return null;
+    this.#sid = w.sid;
+    this.#token = w.token;
+    this.#create = false;
+    this.#established = true;
+    if (w.pingInterval > 0) this.#pingInterval = w.pingInterval;
+    if (w.pingTimeout > 0) this.#pingTimeout = w.pingTimeout;
+    if (w.maxPayload > 0) this.#maxPayload = w.maxPayload;
+    this.#onAck(w.ack);
+    // Re-sequencing is only safe while nothing of the session reached the server.
+    if (!restored && w.ack === 0 && !this.#out.some((e) => e.sent)) this.#dropOversized();
+    return { restored };
   }
 
   /** @param {{ message?: string, data?: unknown }} e */
   #onError(e) {
-    const err = new Error(typeof e.message === 'string' ? e.message : 'connection refused');
-    if (e.data !== undefined) /** @type {any} */ (err).data = e.data;
+    const err = new Error(typeof e?.message === 'string' ? e.message : 'connection refused');
+    if (e?.data !== undefined) /** @type {any} */ (err).data = e.data;
+    const wasConnected = this.connected;
     this.#active = false;
     this.#listen(false);
     this.#clearReconnect();
     this.#dropTransport(WsCode.NORMAL);
+    this.#stopHttp();
+    this.#via = null;
+    this.connected = false;
+    if (wasConnected) this.#lifecycle('disconnect', 'io server disconnect');
     this.#lifecycle('connect_error', err);
   }
 
@@ -491,6 +576,7 @@ export class Socket extends Emitter {
    */
   #onClose(code, reason) {
     const wasConnected = this.connected;
+    this.#via = null;
     this.connected = false;
     this.#dropTransport(WsCode.NORMAL);
     if (code === CloseCode.NORMAL) {
@@ -503,9 +589,59 @@ export class Socket extends Emitter {
     // Session terminated by the server for another reason: start a new one later.
     this.#resetSession();
     this.#sid = this.#token = null;
-    this.#established = false;
+    this.#ensureIds();
     if (wasConnected) this.#lifecycle('disconnect', reason || 'io server disconnect');
     this.#scheduleReconnect(false);
+  }
+
+  /**
+   * A message of the session stream (after WELCOME), from either transport.
+   * @param {unknown[]} msg
+   * @param {boolean} viaHttp
+   * @returns {boolean} false to stop processing the rest of an HTTP response
+   */
+  #onSessionMessage(msg, viaHttp) {
+    switch (msg[0]) {
+      case T.EVENT:
+      case T.REQUEST:
+      case T.REPLY:
+      case T.FAIL: {
+        const seq = /** @type {number} */ (msg[1]);
+        if (seq <= this.#inSeq) {
+          this.#scheduleAck();
+          return true;
+        }
+        if (seq !== this.#inSeq + 1) {
+          // never happens with a conforming server (it sends contiguous ranges)
+          if (!viaHttp) this.#transportLost('sequence gap', true);
+          return false;
+        }
+        this.#inSeq = seq;
+        this.#scheduleAck();
+        this.#dispatch(msg);
+        return true;
+      }
+      case T.VOLATILE:
+        this.#onEvent(/** @type {string} */ (msg[1]), msg.slice(2));
+        return true;
+      case T.ACK:
+      case T.PONG:
+        this.#onAck(/** @type {number} */ (msg[1]));
+        return true;
+      case T.PING:
+        this.#onAck(/** @type {number} */ (msg[1]));
+        if (this.#ws && !viaHttp) {
+          this.#rawSend([T.PONG, this.#inSeq]);
+          this.#unacked = 0;
+        }
+        return true;
+      case T.CLOSE:
+        this.#onClose(/** @type {number} */ (msg[1]), /** @type {string} */ (msg[2]));
+        return false;
+      default:
+        if (!viaHttp) this.#transportLost('parse error', false);
+        return false;
+    }
   }
 
   /** @param {unknown[]} msg */
@@ -617,9 +753,217 @@ export class Socket extends Emitter {
     });
   }
 
+  // ---------------------------------------------------------------- HTTP transport
+
+  #httpUsable() {
+    return this.#opts.http && this.#active && !this.#frozen && !this.#welcomed &&
+      typeof globalThis.fetch === 'function';
+  }
+
+  /** Schedules sending of pending messages over HTTP (batched per tick). */
+  #kickHttp() {
+    if (this.#flushQueued || !this.#httpUsable()) return;
+    this.#flushQueued = true;
+    queueMicrotask(() => {
+      this.#flushQueued = false;
+      this.#flushHttp();
+    });
+  }
+
+  /** Sends pending messages (not already in flight) in one HTTP batch. */
+  #flushHttp() {
+    if (!this.#httpUsable() || this.#httpRetryTimer || this.#httpInFlight >= MAX_HTTP_IN_FLIGHT) return;
+    const limit = (this.#established ? Math.min(this.#maxPayload, 64 * 1024 * 1024) : DEFAULT_HTTP_LIMIT) - 512;
+    /** @type {OutEntry[]} */
+    const batch = [];
+    let size = 0;
+    for (let i = this.#outHead; i < this.#out.length; i++) {
+      const e = this.#out[i];
+      if (e.inFlight || e.size + 5 > limit) continue; // too large ones wait for the WebSocket
+      if (size + e.size + 5 > limit) break;
+      batch.push(e);
+      size += e.size + 5;
+    }
+    if (batch.length === 0) return;
+    const hasRequests = batch.some((e) => e.type === T.REQUEST);
+    this.#httpSend(batch, hasRequests ? this.#opts.httpWait : 0, false);
+  }
+
+  /** Keeps one long poll in flight while in fallback mode. */
+  #poll() {
+    if (!this.#pollMode || this.#polling || this.#httpRetryTimer || !this.#httpUsable()) return;
+    this.#polling = true;
+    this.#httpSend([], this.#pingInterval, true);
+  }
+
+  /**
+   * @param {OutEntry[]} entries
+   * @param {number} wait
+   * @param {boolean} isPoll
+   */
+  async #httpSend(entries, wait, isPoll) {
+    const epoch = this.#epoch;
+    const wasSent = entries.map((e) => e.sent);
+    for (const e of entries) {
+      e.inFlight = true;
+      e.sent = true;
+    }
+    const startedAt = Date.now();
+    /** The server cannot have processed the batch. */
+    let notDelivered = false;
+    this.#httpInFlight++;
+    const ctrl = new AbortController();
+    this.#httpControllers.add(ctrl);
+    const timer = setTimeout(() => ctrl.abort(), wait + this.#opts.timeout);
+    let ok = false;
+    try {
+      const hello = this.#hello();
+      hello.wait = wait;
+      if (this.#create) {
+        const auth = await this.#resolveAuth();
+        if (auth !== undefined) hello.auth = auth;
+      }
+      const { body, binary } = encodeBatch([JSON.stringify([T.HELLO, hello]), ...entries.map((e) => e.data)]);
+      const res = await globalThis.fetch(this.#httpUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': binary ? 'application/octet-stream' : 'text/plain;charset=UTF-8' },
+        body,
+        signal: ctrl.signal,
+        cache: 'no-store',
+        credentials: this.#opts.withCredentials ? 'include' : 'same-origin',
+      });
+      if (res.status !== 200) {
+        notDelivered = REJECTED_STATUSES.has(res.status);
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const isBinary = (res.headers.get('content-type') ?? '').startsWith('application/octet-stream');
+      const data = isBinary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+      if (epoch !== this.#epoch) return;
+      ok = this.#onHttpResponse(decodeBatch(data), entries);
+    } catch (err) {
+      ok = false;
+      if (err?.name !== 'AbortError' && Date.now() - startedAt < HTTP_FAST_FAIL) notDelivered = true;
+    } finally {
+      clearTimeout(timer);
+      if (notDelivered && epoch === this.#epoch) entries.forEach((e, i) => (e.sent = wasSent[i]));
+      this.#httpControllers.delete(ctrl);
+      this.#httpInFlight--;
+      if (isPoll) this.#polling = false;
+      if (epoch === this.#epoch) {
+        for (const e of entries) e.inFlight = false;
+        if (ok) {
+          this.#httpFailures = 0;
+          // what the response did not acknowledge is resent a bit later (server may be holding
+          // it until a gap fills, or it waits for the WebSocket)
+          const pending = entries.some((e) => this.#isBuffered(e));
+          if (pending) this.#httpRetryAfter(HTTP_RESEND_DELAY);
+          this.#kickHttp();
+          this.#poll();
+        } else if (this.#active) {
+          this.#onHttpFailure();
+        }
+      }
+    }
+  }
+
+  /**
+   * @param {unknown[][]} msgs
+   * @param {OutEntry[]} entries carried by the request
+   * @returns {boolean} whether the response was valid
+   */
+  #onHttpResponse(msgs, entries) {
+    const first = msgs[0];
+    if (!first) return false;
+    if (first[0] === T.ERROR) {
+      this.#onError(/** @type {any} */ (first[1]));
+      return true;
+    }
+    if (first[0] !== T.WELCOME) return false;
+    const w = /** @type {Welcome} */ (first[1]);
+    const r = this.#applyWelcome(w);
+    if (!r) return false;
+    for (const e of entries) e.inFlight = false;
+    for (let i = 1; i < msgs.length; i++) {
+      if (!this.#onSessionMessage(msgs[i], true)) return true;
+    }
+    if (this.#pollMode && !this.#welcomed && this.#active) this.#setConnected('http', r.restored);
+    if (w.more) this.#httpSend([], 0, false);
+    return true;
+  }
+
+  #onHttpFailure() {
+    this.#httpFailures++;
+    if (this.#via === 'http' && this.#httpFailures >= 2) {
+      this.#via = null;
+      this.connected = false;
+      this.#lifecycle('disconnect', 'transport error');
+    }
+    const n = Math.min(this.#httpFailures, 5);
+    this.#httpRetryAfter(Math.min(5000, 250 * 2 ** n) * (1 - Math.random() * 0.5));
+  }
+
+  #httpRetryAfter(delay) {
+    if (this.#httpRetryTimer) return;
+    this.#httpRetryTimer = setTimeout(() => {
+      this.#httpRetryTimer = null;
+      this.#kickHttp();
+      this.#poll();
+    }, delay);
+  }
+
+  #retryHttpNow() {
+    if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
+    this.#httpRetryTimer = null;
+    this.#kickHttp();
+    this.#poll();
+  }
+
+  /** Aborts HTTP requests and timers. */
+  #stopHttp() {
+    for (const c of this.#httpControllers) c.abort();
+    this.#httpControllers.clear();
+    if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
+    this.#httpRetryTimer = null;
+    this.#pollMode = false;
+    this.#polling = false;
+    this.#httpFailures = 0;
+  }
+
+  /** The server may have a session for us (even if its WELCOME has not arrived yet). */
+  #sessionMayExist() {
+    return this.#established || this.#httpInFlight > 0 || this.#out.some((e) => e.sent);
+  }
+
+  /**
+   * Tells the server the session is over when no WebSocket is open. With `create` the server
+   * finishes creating the session first (concurrent creates are serialized), then closes it.
+   * @param {boolean} beacon use navigator.sendBeacon (page unload)
+   */
+  #sendCloseOverHttp(beacon) {
+    if (!this.#opts.http || !this.#sid) return;
+    const body = JSON.stringify([[T.HELLO, this.#hello()], [T.CLOSE, CloseCode.NORMAL, '']]);
+    try {
+      const nav = /** @type {any} */ (globalThis.navigator);
+      if (beacon && typeof nav?.sendBeacon === 'function') {
+        nav.sendBeacon(this.#httpUrl, new Blob([body], { type: 'text/plain;charset=UTF-8' }));
+      } else if (typeof globalThis.fetch === 'function') {
+        globalThis.fetch(this.#httpUrl, {
+          method: 'POST',
+          body,
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+          keepalive: true,
+          credentials: this.#opts.withCredentials ? 'include' : 'same-origin',
+        }).catch(() => {});
+      }
+    } catch {
+      // best effort
+    }
+  }
+
   // ---------------------------------------------------------------- acks and buffer
 
   #scheduleAck() {
+    if (!this.#welcomed) return; // over HTTP the next HELLO carries the ack
     if (++this.#unacked >= this.#opts.ackThreshold) {
       this.#flushAck();
     } else if (!this.#ackTimer) {
@@ -641,7 +985,7 @@ export class Socket extends Emitter {
   /** @param {number} n */
   #onAck(n) {
     if (n > this.#outSeq) {
-      this.#transportLost('parse error', false);
+      if (this.#ws) this.#transportLost('parse error', false);
       return;
     }
     const out = this.#out;
@@ -660,6 +1004,12 @@ export class Socket extends Emitter {
     this.#outHead = head;
   }
 
+  /** @param {OutEntry} e */
+  #isBuffered(e) {
+    const h = this.#out[this.#outHead];
+    return h !== undefined && e.seq >= h.seq && this.#out[this.#outHead + (e.seq - h.seq)] === e;
+  }
+
   /** Buffered messages larger than the server's limit can never be delivered. */
   #dropOversized() {
     const max = this.#maxPayload;
@@ -669,8 +1019,7 @@ export class Socket extends Emitter {
     const keep = live.filter((e) => e.size <= max);
     for (const e of live) {
       if (e.size <= max) continue;
-      const p = this.#pending.get(e.seq);
-      if (p) this.#answer(e.seq, new RangeError(`message exceeds maxPayload (${max} bytes)`));
+      if (this.#pending.has(e.seq)) this.#answer(e.seq, new RangeError(`message exceeds maxPayload (${max} bytes)`));
     }
     this.#renumber(keep);
   }
@@ -680,6 +1029,7 @@ export class Socket extends Emitter {
    * drop transmitted-but-unacknowledged ones unless `resendUnacked`, fail their requests.
    */
   #resetSession() {
+    this.#epoch++;
     const keep = [];
     const dropped = [];
     for (let i = this.#outHead; i < this.#out.length; i++) {
@@ -704,6 +1054,7 @@ export class Socket extends Emitter {
     this.#unacked = 0;
     this.#renumber(keep);
     this.#established = false;
+    this.#connectedOnce = false;
     if (dropped.length && this.#opts.onDrop) {
       try {
         this.#opts.onDrop(dropped.map((e) => ({ event: /** @type {string} */ (e.event), args: e.args ?? [] })));
@@ -727,6 +1078,7 @@ export class Socket extends Emitter {
       e.data = encodeWithTail(e.type, e.seq, e.tail);
       e.size = byteLength(e.data);
       e.sent = false;
+      e.inFlight = false;
       bytes += e.size;
       if (p) {
         p.seq = e.seq;
@@ -743,6 +1095,8 @@ export class Socket extends Emitter {
 
   /** Forgets the session completely (explicit disconnect). */
   #endSession() {
+    this.#epoch++;
+    this.#stopHttp();
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const p of pending) {
@@ -761,6 +1115,8 @@ export class Socket extends Emitter {
     this.#unacked = 0;
     this.#sid = this.#token = null;
     this.#established = false;
+    this.#connectedOnce = false;
+    this.#via = null;
     this.connected = false;
     this.recovered = false;
   }
@@ -784,12 +1140,14 @@ export class Socket extends Emitter {
     }
     this.#outSeq = seq;
     /** @type {OutEntry} */
-    const entry = { seq, type, tail, data, size, sent: false, event, args };
+    const entry = { seq, type, tail, data, size, sent: false, inFlight: false, event, args };
     this.#out.push(entry);
     this.#outBytes += size;
     if (this.#ws && this.#welcomed) {
       this.#ws.send(data);
       entry.sent = true;
+    } else {
+      this.#kickHttp();
     }
     return seq;
   }
@@ -817,17 +1175,20 @@ export class Socket extends Emitter {
 
   #onPageHide = (/** @type {PageTransitionEvent} */ e) => {
     if (e.persisted) {
-      // Into bfcache: keep the session, drop the transport, resume on pageshow.
+      // Into bfcache: keep the session, drop the transports, resume on pageshow.
       this.#frozen = true;
       this.#clearReconnect();
+      for (const c of this.#httpControllers) c.abort();
       const wasConnected = this.connected;
       this.#dropTransport(WsCode.NORMAL);
+      this.#via = null;
       this.connected = false;
       if (wasConnected) this.#lifecycle('disconnect', 'transport close');
       return;
     }
     // Leaving for good: free the session on the server right away.
     if (this.#ws && this.#welcomed) this.#rawSend([T.CLOSE, CloseCode.NORMAL, '']);
+    else if (this.#sessionMayExist()) this.#sendCloseOverHttp(true);
   };
 
   #onProbeEvent = () => this.probe();
@@ -952,7 +1313,7 @@ export class Socket extends Emitter {
     return this;
   }
 
-  /** The next emit is dropped unless it can be sent right now. */
+  /** The next emit is dropped unless it can be sent over the WebSocket right now. */
   get volatile() {
     this.#flagVolatile = true;
     return this;

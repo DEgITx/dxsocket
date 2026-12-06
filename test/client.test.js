@@ -199,13 +199,14 @@ describe('reconnection and recovery', () => {
     await waitFor(() => clientGot.length === 1 && serverGot.length === 1);
 
     proxy.kill();
-    await waitFor(() => !socket.connected && !s.connected);
+    await waitFor(() => socket.transport !== 'websocket' && !s.connected);
     socket.emit('srv', 2);
     socket.emit('srv', 3);
     s.emit('c', 2);
     s.emit('c', 3);
 
-    await waitFor(() => clientGot.length === 3 && serverGot.length === 3);
+    // (2 and 3 may already travel over HTTP before the WebSocket is back)
+    await waitFor(() => clientGot.length === 3 && serverGot.length === 3 && s.connected);
     assert.deepEqual(clientGot, [1, 2, 3]);
     assert.deepEqual(serverGot, [1, 2, 3]);
     assert.equal(connections, 1);

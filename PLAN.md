@@ -22,6 +22,8 @@ goes into the library.
 | Talkvio | Reference only: Talkvio will be patched during migration, so dxsocket follows socket.io/Talkvio only where that is the better design |
 | RPC | First-class: `FAIL` message (remote errors, fail-fast `NO_HANDLER`); server-level handlers `io.handle(name, async (socket, ...args) => result)` registered once, not per connection; client `socket.request(name, ...args)` → Promise (`emitWithAck` kept as alias). socket.io-style `on(name, (...args, cb))` still works |
 | Auth | Once per session (`HELLO.auth` → `io.use`, re-checked on resume), user kept in `socket.data`; no credentials in every request |
+| HTTP transport | Used for every message while the WebSocket is not open (start, reconnects), not only as a fallback; long polling only after repeated WebSocket failures |
+| HTTP "transmitted" | A batch rejected before processing (400/403/405/413/503) or failing at the network level within 1 s does not count as transmitted, so offline emits survive a session loss |
 | Large uploads | Not a library feature: app-level chunks over reliable messages (no retry logic needed — chunks survive reconnects) or a plain HTTP upload; keep `maxPayload` moderate to avoid head-of-line blocking |
 
 ## Stage 0 — Specification ✅ (draft)
@@ -103,12 +105,31 @@ goes into the library.
 
 ## Stage 5 — HTTP transport
 
-- [ ] Server: `POST <path>?v=1`, batch parsing, `wait` hold rules, response with contiguous
-      outbound range and `more`, reorder window, `413`/`400`, CORS option.
-- [ ] Client: send emits over HTTP while the WebSocket is not open, same-tick batching, no message
-      in two concurrent requests, retransmission rules, long-poll fallback mode after repeated
-      WebSocket failures, `sendBeacon` CLOSE.
-- [ ] Switching HTTP → WebSocket without duplicates or losses.
+- [x] Shared batch codec (`encodeBatch`/`decodeBatch`: JSON array or binary records).
+- [x] Server (`src/server/http.js`): `POST <path>?v=1` intercepted on the HTTP server (other
+      request listeners keep working), batch parsing, `wait` hold rules (requests answered / any
+      outbound / timeout, `httpWaitMax`), contiguous outbound range with `more`, out-of-order hold
+      window, `[WELCOME, CLOSE]` when the session ended during a poll, 400/403/405/413/503, CORS
+      option with preflight. HELLO handling shared with WebSocket (`_establish`, `hello.js`).
+- [x] Server session state covers HTTP: ACTIVE while a WebSocket is attached or HTTP was used within
+      `pingInterval + pingTimeout`; `socket.transport` is `'websocket' | 'http' | null`.
+- [x] A failed resume over HTTP does not process the batch (seqs of the lost session).
+- [x] Client: emits while the WebSocket is not open go out at once in HTTP batches (same-tick
+      batching, ≤ 4 in flight, never the same message in two requests in flight), replies come
+      back in the same response (`httpWait`); pushes ride along in responses.
+- [x] Client: long-poll fallback after `pollAfter` failed WebSocket attempts (`connect` with
+      `transport === 'http'`), the WebSocket keeps being retried and takes over silently.
+- [x] Client: HTTP retransmission rules, backoff on failures, resend delay for unacknowledged
+      messages, stale responses ignored after a session reset (epoch).
+- [x] Client: `disconnect()` / `pagehide` send CLOSE over HTTP (`fetch keepalive` / `sendBeacon`)
+      when no WebSocket is open, also while the session-creating request is still in flight.
+- [x] Loss detection: only a different `sid` means a lost session; `resumed: false` with our sid is
+      the late response of the request that created it.
+- [x] Tests: `test/http.test.js` (raw batches), `test/client-http.test.js` (slow and blocked
+      WebSocket), mixed-transport chaos scenario in `test/chaos.test.js`.
+- [ ] Known edge: if an expired session is resumed concurrently over HTTP and WebSocket, the server
+      creates two new sessions; the client converges on the last one (the other expires). Could be
+      fixed by letting HELLO carry a fallback client id for re-creation.
 
 ## Stage 6 — Reliability and performance
 

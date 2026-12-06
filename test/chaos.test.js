@@ -9,9 +9,29 @@ import { startProxy } from './helpers/proxy.js';
 const N_EVENTS = 1500;
 const N_REQUESTS = 300;
 
-test('chaos: random kills and stalls during bidirectional streams', { timeout: 60000 }, async () => {
+/** A WebSocket that fails to open half of the time (flaky proxy / network). */
+class FlakyWebSocket extends WebSocket {
+  constructor(url, protocol) {
+    if (Math.random() < 0.5) throw new Error('blocked');
+    super(url, protocol);
+  }
+}
+
+test('chaos: random kills and stalls during bidirectional streams', { timeout: 60000 }, () =>
+  runChaos({ flakyWs: false }));
+
+test('chaos: flaky WebSocket, traffic mixed with HTTP and long polling', { timeout: 60000 }, () =>
+  runChaos({ flakyWs: true }));
+
+async function runChaos({ flakyWs }) {
   const env = await startServer({ ackDelay: 5, pingInterval: 150, pingTimeout: 150 });
   const proxy = await startProxy(env.port);
+  const realFetch = globalThis.fetch;
+  let httpRequests = 0;
+  globalThis.fetch = (...args) => {
+    httpRequests++;
+    return realFetch(...args);
+  };
 
   const serverGot = [];
   let connections = 0;
@@ -32,6 +52,8 @@ test('chaos: random kills and stalls during bidirectional streams', { timeout: 6
     reconnectionDelayMax: 40,
     probeTimeout: 100,
     ackDelay: 5,
+    pollAfter: 2,
+    ...(flakyWs ? { WebSocket: FlakyWebSocket } : {}),
   });
   const clientGot = [];
   s.on('srv', (n) => clientGot.push(n));
@@ -95,11 +117,13 @@ test('chaos: random kills and stalls during bidirectional streams', { timeout: 6
     assert.equal(notRecovered, 0, 'every reconnect resumed the session');
     assert.ok(failures > 10, `chaos actually happened (${failures} failures)`);
     assert.ok(reconnects > 5, `client reconnected (${reconnects} connects)`);
+    if (flakyWs) assert.ok(httpRequests > 10, `HTTP was used (${httpRequests} requests)`);
 
   } finally {
     chaosOn = false;
+    globalThis.fetch = realFetch;
     s.disconnect();
     await proxy.close();
     await new Promise((r) => env.io.close(() => r()));
   }
-});
+}

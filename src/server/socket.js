@@ -22,7 +22,7 @@ const emitLocal = Emitter.prototype.emit;
 
 /**
  * @typedef {object} ConnInfo the transport currently attached (or last attached)
- * @property {'websocket' | null} transport
+ * @property {'websocket' | 'http'} transport
  * @property {string} address
  * @property {Record<string, string | string[] | undefined>} headers
  */
@@ -72,9 +72,9 @@ export class Socket extends Emitter {
     return this.nsp.server;
   }
 
-  /** Whether a transport is attached right now. */
+  /** Whether the client is reachable right now (WebSocket attached or HTTP used recently). */
   get connected() {
-    return this.#session.ws !== null;
+    return this.#session.state === 'active';
   }
 
   /** Whether the session has ended. */
@@ -82,9 +82,9 @@ export class Socket extends Emitter {
     return this.#session.closed;
   }
 
-  /** @returns {'websocket' | null} */
+  /** @returns {'websocket' | 'http' | null} */
   get transport() {
-    return this.#session.ws ? 'websocket' : null;
+    return this.#session.transport;
   }
 
   // ---------------------------------------------------------------- emitting

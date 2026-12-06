@@ -3,14 +3,22 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { decode } from '../shared/codec.js';
-import { CloseCode, ID_RE, LostReason, SUBPROTOCOL, T, WsCode } from '../shared/constants.js';
-import { ProtocolError } from '../shared/errors.js';
+import { CloseCode, LostReason, SUBPROTOCOL, T, WsCode } from '../shared/constants.js';
 import { Namespace } from './namespace.js';
 import { Session } from './session.js';
 import { Socket } from './socket.js';
 import { packControl } from './packet.js';
 import { acceptUpgrade, checkUpgrade, rejectUpgrade } from './ws/handshake.js';
 import { WebSocketConnection } from './ws/connection.js';
+import { handleHttp } from './http.js';
+import { parseHello } from './hello.js';
+
+/**
+ * @typedef {object} CorsOptions
+ * @property {string | string[] | boolean | ((origin: string) => boolean)} origin allowed origins
+ *   (`true`: any)
+ * @property {boolean} [credentials] send Access-Control-Allow-Credentials
+ */
 
 /**
  * @typedef {object} ServerOptions
@@ -28,6 +36,9 @@ import { WebSocketConnection } from './ws/connection.js';
  *   accept or refuse a transport before the handshake (e.g. Origin check)
  * @property {boolean} [destroyUpgrade] destroy upgrade requests for other paths nobody answered, default true
  * @property {number} [destroyUpgradeTimeout] ms, default 1000
+ * @property {number} [httpWaitMax] max ms an HTTP request may be held (long poll), default
+ *   min(30000, pingInterval)
+ * @property {CorsOptions | false} [cors] CORS for the HTTP transport (cross-origin clients), default off
  * @property {(err: unknown, socket: Socket | null, context: string) => void} [onError]
  *   errors thrown by application handlers; default: console.error
  */
@@ -46,6 +57,8 @@ const DEFAULTS = {
   allowRequest: null,
   destroyUpgrade: true,
   destroyUpgradeTimeout: 1000,
+  httpWaitMax: 0,
+  cors: false,
   onError: null,
 };
 
@@ -63,36 +76,6 @@ function safeEqual(a, b) {
   const x = Buffer.from(a);
   const y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
-}
-
-/**
- * @typedef {object} Hello parsed HELLO fields
- * @property {string} ns
- * @property {unknown} auth
- * @property {string | null} sid
- * @property {string | null} token
- * @property {boolean} create
- * @property {number} ack
- */
-
-/**
- * @param {Record<string, unknown>} h
- * @returns {Hello}
- */
-function parseHello(h) {
-  const ns = h.ns === undefined ? '/' : h.ns;
-  if (typeof ns !== 'string' || !ns.startsWith('/')) throw new ProtocolError('bad ns');
-  const ack = h.ack === undefined ? 0 : h.ack;
-  if (!Number.isInteger(ack) || ack < 0) throw new ProtocolError('bad ack');
-  let sid = null;
-  let token = null;
-  if (h.sid !== undefined || h.token !== undefined) {
-    if (typeof h.sid !== 'string' || !ID_RE.test(h.sid)) throw new ProtocolError('bad sid');
-    if (typeof h.token !== 'string' || !ID_RE.test(h.token)) throw new ProtocolError('bad token');
-    sid = h.sid;
-    token = h.token;
-  }
-  return { ns, auth: h.auth, sid, token, create: h.create === true && sid !== null, ack };
 }
 
 /**
@@ -134,6 +117,9 @@ export class Server {
   #closed = false;
 
   #onUpgrade = (req, socket, head) => this.#handleUpgrade(req, socket, head);
+  /** @type {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void} */
+  #onRequest = () => {};
+  #restoreRequestListeners = () => {};
 
   /**
    * @param {import('node:http').Server | number | ServerOptions} [srv]
@@ -147,6 +133,7 @@ export class Server {
     const o = { ...DEFAULTS, ...opts };
     o.path = '/' + o.path.replace(/^\/+|\/+$/g, '');
     if (!o.maxBufferedBytes) o.maxBufferedBytes = Math.max(4 * 1024 * 1024, o.maxPayload);
+    if (!o.httpWaitMax) o.httpWaitMax = Math.min(30000, o.pingInterval);
     this.opts = /** @type {Required<ServerOptions>} */ (o);
     this.sockets = this.of('/');
 
@@ -168,6 +155,26 @@ export class Server {
   attach(srv) {
     this.httpServer = srv;
     srv.on('upgrade', this.#onUpgrade);
+    // Requests to our path are handled here; everything else goes to the listeners that were
+    // registered before attach() (e.g. an Express app passed to http.createServer).
+    const previous = srv.listeners('request').slice();
+    srv.removeAllListeners('request');
+    this.#restoreRequestListeners = () => {
+      srv.off('request', this.#onRequest);
+      for (const l of previous) srv.on('request', l);
+    };
+    this.#onRequest = (req, res) => {
+      if (this.#isOurPath(req.url ?? '')) {
+        handleHttp(this, req, res).catch((err) => {
+          this._reportError(err, null, 'http');
+          if (!res.headersSent) res.writeHead(500).end();
+          else res.destroy();
+        });
+        return;
+      }
+      for (const l of previous) l.call(srv, req, res);
+    };
+    srv.on('request', this.#onRequest);
     return this;
   }
 
@@ -216,6 +223,7 @@ export class Server {
       if (this.#sweepTimer) clearInterval(this.#sweepTimer);
       if (this.#ackTimer) clearTimeout(this.#ackTimer);
       this.httpServer?.off('upgrade', this.#onUpgrade);
+      this.#restoreRequestListeners();
     }
     if (this.httpServer) {
       this.httpServer.close(cb);
@@ -302,6 +310,11 @@ export class Server {
   }
 
   // ---------------------------------------------------------------- transports
+
+  /** @internal */
+  _isClosed() {
+    return this.#closed;
+  }
 
   #isOurPath(url) {
     const q = url.indexOf('?');
@@ -405,7 +418,7 @@ export class Server {
    * @param {Record<string, unknown>} raw
    */
   async #onHello(t, raw) {
-    /** @type {Hello} */
+    /** @type {import('./hello.js').Hello} */
     let h;
     try {
       h = parseHello(raw);
@@ -413,17 +426,39 @@ export class Server {
       this.#refuse(t, err.message);
       return;
     }
-    const nsp = this.#nsps.get(h.ns);
-    if (!nsp) {
-      this.#refuse(t, 'Invalid namespace');
+    const r = await this._establish(h, t.req, () => t.phase === 'pending');
+    if (!r) return;
+    if ('refused' in r) {
+      this.#refuse(t, r.refused.message, r.refused.data);
       return;
     }
+    const { session, resumed, reason, isNew } = r;
+    this.#bind(t, session);
+    session.socket.conn = this.#connInfo(t.req, 'websocket');
+    session.attach(t.ws, isNew ? 0 : h.ack, resumed, reason);
+    if (isNew) session.nsp._onConnection(session.socket);
+  }
+
+  /**
+   * Finds, resumes or creates the session named by a HELLO (PROTOCOL.md §5.1). A new session is
+   * registered and active, but "connection" is not emitted yet: the caller does it once the
+   * transport is ready.
+   * @internal
+   * @param {import('./hello.js').Hello} h
+   * @param {import('node:http').IncomingMessage} req
+   * @param {() => boolean} alive whether the transport is still there
+   * @returns {Promise<null | { refused: { message: string, data?: unknown } } |
+   *   { session: Session, resumed: boolean, reason?: string, isNew: boolean }>}
+   */
+  async _establish(h, req, alive) {
+    const nsp = this.#nsps.get(h.ns);
+    if (!nsp) return { refused: { message: 'Invalid namespace' } };
 
     if (h.sid) {
       const creating = this.#creating.get(h.sid);
       if (creating) await creating;
     }
-    if (t.phase !== 'pending') return;
+    if (!alive() || this.#closed) return null;
 
     /** @type {string | undefined} */
     let reason;
@@ -437,13 +472,7 @@ export class Server {
     } else if (h.sid && !h.create) {
       reason = this.#closedReasons.get(h.sid)?.reason ?? LostReason.UNKNOWN;
     }
-
-    if (session) {
-      this.#bind(t, session);
-      session.socket.conn = this.#connInfo(t.req);
-      session.attach(t.ws, h.ack, true);
-      return;
-    }
+    if (session) return { session, resumed: true, isNew: false };
 
     const clientIds = h.sid !== null && h.create && !reason;
     const sid = clientIds ? /** @type {string} */ (h.sid) : newId(16);
@@ -452,20 +481,18 @@ export class Server {
     if (clientIds) this.#creating.set(sid, new Promise((r) => (done = r)));
     try {
       session = new Session(this, nsp, sid, token);
-      const socket = new Socket(nsp, session, this.#handshake(t.req, h.auth), this.#connInfo(t.req));
+      const socket = new Socket(nsp, session, this.#handshake(req, h.auth), this.#connInfo(req, 'websocket'));
       session.socket = socket;
       try {
         await nsp._runMiddlewares(socket);
       } catch (err) {
-        this.#refuse(t, err?.message ?? String(err), err?.data);
-        return;
+        return { refused: { message: err?.message ?? String(err), data: err?.data } };
       }
-      if (t.phase !== 'pending' || this.#closed) return;
+      if (!alive() || this.#closed) return null;
       this.#sessions.set(sid, session);
       nsp._add(socket);
-      this.#bind(t, session);
-      session.attach(t.ws, 0, false, reason);
-      nsp._onConnection(socket);
+      session.activateNew();
+      return { session, resumed: false, reason, isNew: true };
     } finally {
       if (clientIds) {
         this.#creating.delete(sid);
@@ -516,13 +543,17 @@ export class Server {
     };
   }
 
-  /** @param {import('node:http').IncomingMessage} req */
-  #connInfo(req) {
-    return {
-      transport: /** @type {'websocket'} */ ('websocket'),
-      address: req.socket.remoteAddress ?? '',
-      headers: req.headers,
-    };
+  /**
+   * @internal
+   * @param {import('node:http').IncomingMessage} req
+   * @param {'websocket' | 'http'} transport
+   */
+  _connInfo(req, transport) {
+    return { transport, address: req.socket.remoteAddress ?? '', headers: req.headers };
+  }
+
+  #connInfo(req, transport) {
+    return this._connInfo(req, transport);
   }
 
   // ---------------------------------------------------------------- internal

@@ -306,3 +306,72 @@ export function validate(msg) {
   if (!ok) throw new ProtocolError(`malformed message of type ${msg[0]}`);
   return msg;
 }
+
+// ---------------------------------------------------------------- HTTP batches (PROTOCOL.md §3.3)
+
+/**
+ * Builds an HTTP batch body from encoded messages: a JSON array when all are text, otherwise
+ * binary records `kind (u8) | length (u32 BE) | bytes`.
+ * @param {(string | Uint8Array)[]} items encoded messages
+ * @returns {{ body: string | Uint8Array, binary: boolean }}
+ */
+export function encodeBatch(items) {
+  if (items.every((m) => typeof m === 'string')) {
+    return { body: `[${items.join(',')}]`, binary: false };
+  }
+  const parts = items.map((m) => (typeof m === 'string' ? encoder.encode(m) : m));
+  let size = 0;
+  for (const p of parts) size += 5 + p.byteLength;
+  const out = new Uint8Array(size);
+  const view = new DataView(out.buffer);
+  let off = 0;
+  for (let i = 0; i < parts.length; i++) {
+    out[off] = typeof items[i] === 'string' ? 0x00 : 0x01;
+    view.setUint32(off + 1, parts[i].byteLength);
+    out.set(parts[i], off + 5);
+    off += 5 + parts[i].byteLength;
+  }
+  return { body: out, binary: true };
+}
+
+/**
+ * Parses an HTTP batch body.
+ * @param {string | ArrayBuffer | ArrayBufferView} data text body (JSON) or binary records
+ * @param {(bytes: Uint8Array) => unknown} [wrapBinary]
+ * @returns {unknown[][]}
+ * @throws {ProtocolError}
+ */
+export function decodeBatch(data, wrapBinary) {
+  if (typeof data === 'string') {
+    const list = parseJson(data);
+    if (!Array.isArray(list)) throw new ProtocolError('batch is not an array');
+    return list.map((m) => validate(m));
+  }
+  const bytes = toBytes(data);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out = [];
+  let off = 0;
+  while (off < bytes.byteLength) {
+    if (off + 5 > bytes.byteLength) throw new ProtocolError('truncated batch record');
+    const kind = bytes[off];
+    const len = view.getUint32(off + 1);
+    off += 5;
+    if (off + len > bytes.byteLength) throw new ProtocolError('truncated batch record');
+    const rec = bytes.subarray(off, off + len);
+    off += len;
+    if (kind === 0x00) {
+      let text;
+      try {
+        text = decoder.decode(rec);
+      } catch {
+        throw new ProtocolError('invalid UTF-8');
+      }
+      out.push(decode(text));
+    } else if (kind === 0x01) {
+      out.push(decode(rec, wrapBinary));
+    } else {
+      throw new ProtocolError('unknown batch record kind');
+    }
+  }
+  return out;
+}

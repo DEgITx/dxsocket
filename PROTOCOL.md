@@ -110,7 +110,15 @@ messages. The first message MUST be `HELLO` (§4.1); then any number of `EVENT`,
 followed by the server's reliable messages with `seq > HELLO.ack`, **contiguous and in
 ascending order**, possibly including messages already sent over the WebSocket. If the server
 truncates this list (size limit), it sets `WELCOME.more = true`. Volatile messages are not sent
-over HTTP. Non-`200` statuses mean the request failed at the HTTP level.
+over HTTP. If the session has been terminated with a `CLOSE` code (e.g. by the application while
+a long poll was pending), the response ends with that `CLOSE` message. Non-`200` statuses mean
+the request failed at the HTTP level; `400`, `403`, `405`, `413` and `503` are returned before
+any message of the batch is processed.
+
+**Failed resume.** When the response's `WELCOME` has `resumed: false` with a `reason` (the
+session named by `HELLO` is gone and a new one was created), the server MUST NOT process the
+messages of the batch: their seqs belong to the lost session. The client re-sequences and resends
+them in the new session (§8.3).
 
 **When the server responds.** `HELLO.wait` (ms, default `0`, the server MAY cap it; recommended
 cap 30 000) is how long the server may hold the response. It responds as soon as one of:
@@ -444,7 +452,12 @@ over the WebSocket) so the server frees the session immediately instead of after
 `sessionTimeout`. When the page goes to bfcache (`persisted == true`) it SHOULD only close the
 WebSocket and resume on `pageshow`.
 
-### 8.3 Session lost (`resumed: false` after a resume attempt)
+### 8.3 Session lost
+
+The session is lost when a `WELCOME` names a **different `sid`** than the one the client already
+has a `WELCOME` for. A `WELCOME` with the same `sid` and `resumed: false` is not a loss: it is the
+response of the request that created the session, which can arrive after another transport (or a
+concurrent HTTP request) has already attached to it.
 
 The server state of the old session (rooms, data, unacknowledged messages) is gone. The client:
 
@@ -454,6 +467,10 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
 3. Messages that were **transmitted but not acknowledged** may or may not have been accepted by
    the server. They are dropped by default (at-most-once for this edge case); implementations
    SHOULD let the application inspect them or opt into resending them (at-least-once).
+   A message counts as transmitted once it was sent over a WebSocket after `WELCOME` or carried by
+   an HTTP request — except when that request was rejected with one of the statuses that precede
+   processing (§3.3), or failed at the network level so quickly that it most likely never reached
+   the server (implementation-defined threshold, recommended 1 s).
 4. Reports the new session to the application (`connect` with `recovered = false`) so it can
    re-synchronise its state (e.g. log in again, re-join rooms).
 
