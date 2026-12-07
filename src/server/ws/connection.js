@@ -11,8 +11,10 @@ const OP_CLOSE = 0x8;
 const OP_PING = 0x9;
 const OP_PONG = 0xa;
 
-/** Payloads below this size are copied into one buffer with the header (one write). */
-const COALESCE_LIMIT = 4096;
+/** Payloads up to this size are copied into one buffer with the frame header. */
+const COALESCE_LIMIT = 512;
+/** Leading parts up to this size (the per-recipient prefix) are merged into the header. */
+const SMALL_PART = 64;
 /** How long to wait for the peer's close frame before destroying the socket. */
 const CLOSE_TIMEOUT = 3000;
 
@@ -61,6 +63,8 @@ export class WebSocketConnection {
   #closeReason = '';
   /** @type {NodeJS.Timeout | null} */
   #closeTimer = null;
+  /** The socket is corked until the end of the current tick (see #writeFrame). */
+  #tickCorked = false;
 
   /**
    * @param {import('node:net').Socket} socket
@@ -158,38 +162,48 @@ export class WebSocketConnection {
   }
 
   #writeFrame(opcode, parts, size) {
-    let header;
-    if (size < 126) {
-      header = Buffer.allocUnsafe(2);
-      header[1] = size;
-    } else if (size < 65536) {
-      header = Buffer.allocUnsafe(4);
-      header[1] = 126;
-      header.writeUInt16BE(size, 2);
-    } else {
-      header = Buffer.allocUnsafe(10);
-      header[1] = 127;
-      header.writeUInt32BE(Math.floor(size / 0x100000000), 2);
-      header.writeUInt32BE(size >>> 0, 6);
-    }
-    header[0] = 0x80 | opcode;
     const socket = this.#socket;
-    if (size <= COALESCE_LIMIT) {
-      const frame = Buffer.allocUnsafe(header.length + size);
-      header.copy(frame, 0);
-      let off = header.length;
-      for (const p of parts) {
-        frame.set(p, off);
-        off += p.length;
-      }
-      socket.write(frame);
-      return;
+    // Everything written in one tick leaves in one writev syscall instead of one per frame.
+    if (!this.#tickCorked) {
+      this.#tickCorked = true;
+      socket.cork();
+      process.nextTick(this.#tickUncork);
     }
-    socket.cork();
-    socket.write(header);
-    for (const p of parts) socket.write(p);
-    socket.uncork();
+    const hl = size < 126 ? 2 : size < 65536 ? 4 : 10;
+    // the header plus the parts copied next to it: all of a small frame, otherwise only the
+    // small leading parts (a broadcast's shared tail is written by reference, never copied)
+    let k = parts.length;
+    let headSize = hl + size;
+    if (size > COALESCE_LIMIT) {
+      k = 0;
+      headSize = hl;
+      while (k < parts.length && parts[k].length <= SMALL_PART) headSize += parts[k++].length;
+    }
+    const head = Buffer.allocUnsafe(headSize);
+    head[0] = 0x80 | opcode;
+    if (hl === 2) {
+      head[1] = size;
+    } else if (hl === 4) {
+      head[1] = 126;
+      head.writeUInt16BE(size, 2);
+    } else {
+      head[1] = 127;
+      head.writeUInt32BE(Math.floor(size / 0x100000000), 2);
+      head.writeUInt32BE(size >>> 0, 6);
+    }
+    let off = hl;
+    for (let i = 0; i < k; i++) {
+      head.set(parts[i], off);
+      off += parts[i].length;
+    }
+    socket.write(head);
+    for (let i = k; i < parts.length; i++) socket.write(parts[i]);
   }
+
+  #tickUncork = () => {
+    this.#tickCorked = false;
+    this.#socket.uncork();
+  };
 
   /** Fails the connection (RFC 6455 §7.1.7): close frame, then TCP close without waiting. */
   #fail(code, reason) {

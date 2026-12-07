@@ -21,7 +21,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test \"test/**/*.test.js\""
+    "test": "node --test \"test/**/*.test.js\"",
+    "soak": "node --expose-gc test/soak.js"
   },
   "keywords": [
     "websocket",

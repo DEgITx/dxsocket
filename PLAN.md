@@ -25,6 +25,7 @@ goes into the library.
 | HTTP transport | Used for every message while the WebSocket is not open (start, reconnects), not only as a fallback; long polling only after repeated WebSocket failures |
 | HTTP "transmitted" | A batch rejected before processing (400/403/405/413/503) or failing at the network level within 1 s does not count as transmitted, so offline emits survive a session loss |
 | Large uploads | Not a library feature: app-level chunks over reliable messages (no retry logic needed — chunks survive reconnects) or a plain HTTP upload; keep `maxPayload` moderate to avoid head-of-line blocking |
+| Outbound buffer limits | Server: 10000 messages / max(16 MiB, maxPayload) per session, also while connected (unacknowledged messages); exceeding them ends the session explicitly (`overflow`) rather than growing memory without bound |
 
 ## Stage 0 — Specification ✅ (draft)
 
@@ -135,11 +136,29 @@ goes into the library.
 
 - [x] Chaos test (`test/chaos.test.js`): random kills, stalls (half-open TCP) and probes during
       bidirectional event/request streams; asserts exactly-once in-order delivery and a single session.
-- [ ] Longer randomized chaos runs (minutes, many clients, broadcasts) outside the regular test suite.
-- [ ] Scenarios: tab frozen for minutes, network switch, server restart (explicit session loss),
-      buffer overflow, concurrent HTTP + WebSocket during start.
-- [ ] Benchmarks vs socket.io (`bench/`, own `package.json`): throughput, latency, broadcast to
-      10k sockets, memory per idle session.
+- [x] Longer randomized chaos runs outside the regular test suite: `npm run soak -- --duration 600
+      --clients 50` (`test/soak.js`): many clients of three flavours (WebSocket + HTTP, flaky
+      WebSocket → long polling, WebSocket-only), rooms, broadcasts, RPC both ways, random kills /
+      stalls / probes / everyone-offline periods; checks every stream online, then that nothing is
+      left on the server. 4 min × 50 clients: no violations, heap flat.
+- [x] Scenarios (`test/scenarios.test.js`, page events through a fake `window`/`document`): page
+      frozen in the bfcache (within and past `sessionTimeout`), pagehide without bfcache, network
+      switch with a half-open old path (`online`), returning to a visible tab, long offline period
+      with heavy server traffic, server buffer overflow while offline, client send-buffer limit.
+      Server restart and concurrent HTTP + WebSocket start were already covered.
+- [x] Benchmarks vs socket.io (`bench/`, own `package.json`, results in `bench/README.md`):
+      latency, throughput both ways, broadcast to 1k/10k clients, memory per idle client.
+- [x] Optimizations found by profiling: socket writes corked per tick (one `writev` per tick
+      instead of a syscall per frame: s→c throughput ×3.3, broadcast CPU per delivery ÷4–5); large payloads written by
+      reference instead of being copied next to the frame header (a broadcast's shared tail is
+      never copied per recipient); ASCII fast path in `utf8Length`.
+- [x] Server `maxBufferedMessages` default 1000 → 10000 and `maxBufferedBytes` 4 → 16 MiB: a
+      synchronous burst of more than 1000 emits to a connected client (acks cannot arrive in the
+      middle of it) used to end the session.
+- [ ] Client-side throughput in Node is bound by the built-in WebSocket (undici); browsers are
+      not affected. Revisit if Node clients (bots, services) need more.
+- [ ] Expose the reason of a session loss on the client (`WELCOME.reason`: expired / overflow /
+      unknown ...) for logging, e.g. `socket.lostReason` after a `connect` with `recovered: false`.
 
 ## Stage 7 — Release 0.x
 

@@ -32,8 +32,13 @@ async function waitFor(cond, timeout = 3000) {
   }
 }
 
-/** A WebSocket that opens only after `delay` ms (slow handshake on a mobile network). */
+/**
+ * A WebSocket that opens only after `delay` ms, or once the `delay` promise resolves (slow
+ * handshake on a mobile network).
+ * @param {number | Promise<void>} delay
+ */
 function slowWebSocket(delay) {
+  const ready = typeof delay === 'number' ? null : delay;
   return class SlowWebSocket {
     binaryType = 'arraybuffer';
     onopen = null;
@@ -44,7 +49,7 @@ function slowWebSocket(delay) {
     real = null;
     closed = false;
     constructor(url, protocol) {
-      this.timer = setTimeout(() => {
+      const open = () => {
         if (this.closed) return;
         const ws = new WebSocket(url, protocol);
         ws.binaryType = this.binaryType;
@@ -53,7 +58,9 @@ function slowWebSocket(delay) {
         ws.onclose = (e) => this.onclose?.(e);
         ws.onerror = (e) => this.onerror?.(e);
         this.real = ws;
-      }, delay);
+      };
+      if (ready) ready.then(open);
+      else this.timer = setTimeout(open, /** @type {number} */ (delay));
     }
     get readyState() {
       return this.real?.readyState ?? 0;
@@ -95,17 +102,18 @@ describe('client over HTTP', { timeout: 10000 }, () => {
       serverSockets.push(socket);
       socket.emit('welcome', 'hi');
     });
-    const s = client({ WebSocket: slowWebSocket(300) });
+    let openWebSocket;
+    const s = client({ WebSocket: slowWebSocket(new Promise((r) => (openWebSocket = r))) });
     const got = [];
     s.on('welcome', (x) => got.push(x));
-    const t0 = Date.now();
-    const r = await s.request('sum', 2, 3);
-    assert.ok(Date.now() - t0 < 250, 'answered before the WebSocket opened');
+    const r = await s.request('sum', 2, 3); // the WebSocket is still opening
     assert.deepEqual(r, { sum: 5, transport: 'http' });
     assert.equal(s.connected, false);
     assert.deepEqual(got, ['hi']); // pushes ride along in HTTP responses
 
-    await new Promise((res) => s.once('connect', res));
+    const connected = new Promise((res) => s.once('connect', res));
+    openWebSocket();
+    await connected;
     assert.equal(s.transport, 'websocket');
     assert.equal(s.recovered, false);
     assert.equal(serverSockets[0].transport, 'websocket');

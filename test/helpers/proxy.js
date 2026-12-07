@@ -48,9 +48,13 @@ export async function startProxy(targetPort) {
     get connections() {
       return pairs.size;
     },
-    /** Destroys every proxied connection (both sides see a reset). */
-    kill() {
+    /**
+     * Destroys proxied connections (both sides see a reset).
+     * @param {number} [fraction] share of connections to kill, chosen at random
+     */
+    kill(fraction = 1) {
       for (const { client, upstream } of [...pairs]) {
+        if (fraction < 1 && Math.random() >= fraction) continue;
         client.destroy();
         upstream.destroy();
       }
@@ -62,9 +66,12 @@ export async function startProxy(targetPort) {
     /**
      * Current connections go silent for good (half-open TCP) and are destroyed after `ms`;
      * new connections are not affected.
+     * @param {number} ms
+     * @param {number} [fraction] share of connections to stall, chosen at random
      */
-    stall(ms) {
+    stall(ms, fraction = 1) {
       for (const pair of pairs) {
+        if (pair.dead || (fraction < 1 && Math.random() >= fraction)) continue;
         pair.dead = true;
         setTimeout(() => {
           pairs.delete(pair);

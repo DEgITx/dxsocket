@@ -1,0 +1,14 @@
+{
+  "name": "dxsocket-bench",
+  "private": true,
+  "type": "module",
+  "description": "Benchmarks of dxsocket against socket.io (dev only, not part of the package)",
+  "scripts": {
+    "bench": "node --expose-gc run.js"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1",
+    "ws": "^8.23.1"
+  }
+}

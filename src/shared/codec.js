@@ -149,8 +149,11 @@ export function byteLength(data) {
   return typeof data === 'string' ? utf8Length(data) : data.byteLength;
 }
 
+const NON_ASCII = /[^\u0000-\u007f]/;
+
 /** UTF-8 byte length of a string without allocating. */
 export function utf8Length(s) {
+  if (!NON_ASCII.test(s)) return s.length; // the common case, ~3x faster than the loop
   let n = s.length;
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
