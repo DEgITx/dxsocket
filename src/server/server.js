@@ -448,10 +448,12 @@ export class Server {
    * @param {import('./hello.js').Hello} h
    * @param {import('node:http').IncomingMessage} req
    * @param {() => boolean} alive whether the transport is still there
-   * @returns {Promise<null | { refused: { message: string, data?: unknown } } |
+   * @param {boolean} [mayCreate] false: a failed resume (no `create`) returns `{ gone: true }`
+   *   instead of creating a new session (closing HTTP batches)
+   * @returns {Promise<null | { refused: { message: string, data?: unknown } } | { gone: true } |
    *   { session: Session, resumed: boolean, reason?: string, isNew: boolean }>}
    */
-  async _establish(h, req, alive) {
+  async _establish(h, req, alive, mayCreate = true) {
     const nsp = this.#nsps.get(h.ns);
     if (!nsp) return { refused: { message: 'Invalid namespace' } };
 
@@ -474,6 +476,8 @@ export class Server {
       reason = this.#closedReasons.get(h.sid)?.reason ?? LostReason.UNKNOWN;
     }
     if (session) return { session, resumed: true, isNew: false };
+    // a closing HTTP batch never creates a session (PROTOCOL.md §3.3)
+    if (!mayCreate && !h.create) return { gone: true };
 
     const clientIds = h.sid !== null && h.create && !reason;
     const sid = clientIds ? /** @type {string} */ (h.sid) : newId(16);

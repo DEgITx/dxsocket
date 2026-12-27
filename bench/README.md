@@ -1,6 +1,14 @@
-# Benchmarks: dxsocket vs socket.io
+# Dev tooling: benchmarks, type check, browser tests
 
-Dev-only package (not published, not a dependency of `dxsocket`).
+Dev-only package (not published, not a dependency of `dxsocket`):
+
+- `npm run bench` — benchmarks against socket.io (below);
+- `npm run typecheck` — compiles `test/types/usage.ts` against `types/*.d.ts`;
+- `npm run coexist` — socket.io and dxsocket attached to one HTTP server, in either order;
+- `npm run browser` — the client bundle in real browsers with Playwright
+  (`npx playwright install chromium firefox webkit` once; `BROWSERS=chromium,firefox,webkit`).
+
+# Benchmarks: dxsocket vs socket.io
 
 ```
 cd bench

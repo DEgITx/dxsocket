@@ -280,6 +280,7 @@ describe('reconnection and recovery', () => {
     proxy.refuse(false);
     await reconnected;
     assert.equal(s.recovered, false);
+    assert.equal(s.lostReason, 'expired');
     assert.notEqual(s.id, firstId);
     await waitFor(() => sessions.length === 2 && sessions[1].got.length === 2);
     assert.deepEqual(sessions[1].got, ['queued while offline', 'request while offline']);
@@ -338,5 +339,6 @@ describe('reconnection and recovery', () => {
     env = { close: () => new Promise((r) => io2.close(() => r())) };
     await once(s, 'connect');
     assert.equal(s.recovered, false);
+    assert.equal(s.lostReason, 'server shutting down');
   });
 });

@@ -120,6 +120,14 @@ session named by `HELLO` is gone and a new one was created), the server MUST NOT
 messages of the batch: their seqs belong to the lost session. The client re-sequences and resends
 them in the new session (§8.3).
 
+**Closing batches.** A batch that contains `CLOSE` and whose `HELLO` resumes a session (no
+`create`) never creates one: if the resume fails, the server MUST NOT create a new session (no
+middlewares, no application events) and responds `204` with an empty body. A client leaving a
+page may therefore send its closing batch (typically with `navigator.sendBeacon`) even when it is
+not sure the session still exists, or in addition to a `CLOSE` sent over the WebSocket, which
+browsers do not always deliver while a page is being unloaded. (With `create`, the server
+completes the creation of the session first and then closes it, §5.3.)
+
 **When the server responds.** `HELLO.wait` (ms, default `0`, the server MAY cap it; recommended
 cap 30 000) is how long the server may hold the response. It responds as soon as one of:
 
@@ -447,9 +455,10 @@ successful `WELCOME`; the next attempt is made immediately on a liveness event (
 ### 8.2 Leaving the page
 
 When the page is unloaded for good (`pagehide` with `persisted == false`), a browser client
-SHOULD send `CLOSE` code 0 (via `navigator.sendBeacon` with an HTTP batch `[HELLO, CLOSE]`, or
-over the WebSocket) so the server frees the session immediately instead of after
-`sessionTimeout`. When the page goes to bfcache (`persisted == true`) it SHOULD only close the
+SHOULD send `CLOSE` code 0 so the server frees the session immediately instead of after
+`sessionTimeout`: over the WebSocket if it is open, **and** with `navigator.sendBeacon` as an HTTP
+batch `[HELLO, CLOSE]` (browsers do not reliably deliver WebSocket frames sent during unload;
+a closing batch for a session that is already gone is harmless, §3.3). When the page goes to bfcache (`persisted == true`) it SHOULD only close the
 WebSocket and resume on `pageshow`.
 
 ### 8.3 Session lost

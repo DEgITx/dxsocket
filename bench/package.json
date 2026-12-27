@@ -2,13 +2,21 @@
   "name": "dxsocket-bench",
   "private": true,
   "type": "module",
-  "description": "Benchmarks of dxsocket against socket.io (dev only, not part of the package)",
+  "description": "Dev tooling of dxsocket (benchmarks against socket.io, type checks); not part of the package",
   "scripts": {
-    "bench": "node --expose-gc run.js"
+    "bench": "node --expose-gc run.js",
+    "typecheck": "tsc -p ../test/types",
+    "coexist": "node coexist.js",
+    "browser": "node --test browser.test.js"
   },
   "dependencies": {
     "socket.io": "^4.8.1",
     "socket.io-client": "^4.8.1",
     "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "playwright": "^1.66.1",
+    "typescript": "^5.9.3"
   }
 }

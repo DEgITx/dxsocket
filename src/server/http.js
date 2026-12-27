@@ -64,9 +64,15 @@ export async function handleHttp(server, req, res) {
     return plain(res, 400, err instanceof ProtocolError ? err.message : 'bad request');
   }
 
-  const r = await server._establish(h, req, () => !gone);
+  const closing = msgs.some((m) => m[0] === T.CLOSE);
+  const r = await server._establish(h, req, () => !gone, !closing);
   if (!r) {
     if (!gone) plain(res, 503, 'server shutting down');
+    return;
+  }
+  if ('gone' in r) {
+    // a closing batch for a session that no longer exists: nothing to do (PROTOCOL.md §3.3)
+    res.writeHead(204).end();
     return;
   }
   if ('refused' in r) {

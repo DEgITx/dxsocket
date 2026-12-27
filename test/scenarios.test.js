@@ -112,6 +112,7 @@ describe('scenarios', { timeout: 10000 }, () => {
     assert.deepEqual(got, range(300));
     assert.deepEqual(await fromClient, ['while frozen']);
     assert.equal(s.recovered, true);
+    assert.equal(s.lostReason, undefined);
     assert.deepEqual(serverEvents, ['suspend', 'resume']);
     assert.deepEqual(clientEvents, ['disconnect:transport close', 'connect:true']);
   });
@@ -130,6 +131,7 @@ describe('scenarios', { timeout: 10000 }, () => {
     page.show(true);
     await once(s, 'connect');
     assert.equal(s.recovered, false);
+    assert.equal(s.lostReason, 'expired');
     assert.notEqual(s.id, firstId);
     assert.equal((await second).id, s.id);
   });
@@ -231,6 +233,7 @@ describe('scenarios', { timeout: 10000 }, () => {
     proxy.refuse(false);
     await once(s, 'connect');
     assert.equal(s.recovered, false);
+    assert.equal(s.lostReason, 'overflow');
     (await second).emit('srv', 'fresh');
     await waitFor(() => got.length === 1);
     assert.deepEqual(got, ['fresh']);

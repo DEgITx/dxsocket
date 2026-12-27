@@ -1,6 +1,6 @@
 {
   "name": "dxsocket",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Realtime client/server library with a socket.io-compatible API, reliable exactly-once delivery across reconnects and zero dependencies",
   "type": "module",
   "license": "MIT",
@@ -9,20 +9,32 @@
     "node": ">=22"
   },
   "exports": {
-    ".": "./src/server/index.js",
-    "./client": "./src/client/index.js",
+    ".": {
+      "types": "./types/server.d.ts",
+      "default": "./src/server/index.js"
+    },
+    "./client": {
+      "types": "./types/client.d.ts",
+      "default": "./src/client/index.js"
+    },
+    "./dist/*": "./dist/*",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
     "types",
+    "dist",
     "PROTOCOL.md",
     "README.md",
+    "MIGRATION.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "test": "node --test \"test/**/*.test.js\"",
-    "soak": "node --expose-gc test/soak.js"
+    "soak": "node --expose-gc test/soak.js",
+    "build": "node scripts/build.js",
+    "prepack": "node scripts/build.js && npm test"
   },
   "keywords": [
     "websocket",
@@ -31,5 +43,6 @@
     "rpc",
     "reconnect",
     "session"
-  ]
+  ],
+  "types": "./types/server.d.ts"
 }

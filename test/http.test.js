@@ -198,6 +198,34 @@ describe('HTTP transport', () => {
     assert.deepEqual(got, []);
   });
 
+  test('a closing batch never creates a session: 204 for a session that is gone', async () => {
+    await setup();
+    let connections = 0;
+    let middlewares = 0;
+    env.io.use((socket, next) => { middlewares++; next(); });
+    env.io.on('connection', () => connections++);
+    // unknown session (e.g. expired while the tab was in the background, then the tab is closed)
+    const res = await fetch(env.httpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify([[T.HELLO, { ...ids(), ack: 0 }], [T.CLOSE, 0, '']]),
+    });
+    assert.equal(res.status, 204);
+    assert.equal(await res.text(), '');
+    // CLOSE over the WebSocket first, then the same session's beacon: no second session
+    const ws = await RawClient.connect(env.url);
+    const { sid, token } = ids();
+    await ws.hello({ sid, token, create: true, ack: 0 });
+    ws.send([T.CLOSE, 0, '']);
+    await ws.closed;
+    const beacon = await post([[T.HELLO, { sid, token, ack: 0 }], [T.CLOSE, 0, '']]);
+    assert.equal(beacon.status, 204);
+    await sleep(20);
+    assert.equal(connections, 1);
+    assert.equal(middlewares, 1);
+    assert.equal(env.io.sockets.sockets.size, 0);
+  });
+
   test('middleware refusal answers ERROR', async () => {
     await setup();
     env.io.use((s, next) => next(Object.assign(new Error('nope'), { data: 1 })));

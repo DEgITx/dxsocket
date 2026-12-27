@@ -25,6 +25,8 @@ goes into the library.
 | HTTP transport | Used for every message while the WebSocket is not open (start, reconnects), not only as a fallback; long polling only after repeated WebSocket failures |
 | HTTP "transmitted" | A batch rejected before processing (400/403/405/413/503) or failing at the network level within 1 s does not count as transmitted, so offline emits survive a session loss |
 | Large uploads | Not a library feature: app-level chunks over reliable messages (no retry logic needed — chunks survive reconnects) or a plain HTTP upload; keep `maxPayload` moderate to avoid head-of-line blocking |
+| Closing beacon | On final `pagehide` the client sends `[HELLO, CLOSE]` by `sendBeacon` always (first), plus CLOSE over the WebSocket; a closing batch that cannot resume never creates a session |
+| Browser global | The classic-script bundle defines `window.dxsocket` (`dxsocket.io()`), not `window.io`, so socket.io's client can be loaded on the same page during a migration |
 | Outbound buffer limits | Server: 10000 messages / max(16 MiB, maxPayload) per session, also while connected (unacknowledged messages); exceeding them ends the session explicitly (`overflow`) rather than growing memory without bound |
 
 ## Stage 0 — Specification ✅ (draft)
@@ -51,7 +53,7 @@ goes into the library.
 - [x] Writer: small frames coalesced into one write, large ones via `cork`/`uncork`.
 - [x] Tests with Node's built-in `WebSocket` and raw TCP frames (`test/ws.test.js`).
 - [ ] Backpressure: react to `bufferedAmount` (slow readers) beyond the session buffer limits.
-- [ ] Browser smoke test (with stage 4).
+- [x] Browser smoke test: `bench/browser.test.js` (Playwright, Chromium/Firefox/WebKit), see stage 7.
 - [ ] (later) `permessage-deflate` via `node:zlib`.
 
 ## Stage 3 — Server core (`src/server/`)
@@ -77,7 +79,7 @@ goes into the library.
 - [ ] `revalidateOnResume`: re-run middlewares with the fresh `HELLO.auth` on resume (`reason: "rejected"`).
 - [ ] Extract rooms into an adapter interface (prerequisite for the cluster).
 - [ ] `socket.use()` per-event middlewares; dynamic namespaces (`io.of(regex | fn)`).
-- [ ] `types/server.d.ts`.
+- [x] `types/server.d.ts`.
 
 ## Stage 4 — JS client, WebSocket part (`src/client/`)
 
@@ -101,8 +103,8 @@ goes into the library.
 - [x] End-to-end tests through a failure-injecting TCP proxy (`test/client.test.js`,
       `test/helpers/proxy.js`) and a chaos test (`test/chaos.test.js`).
 - [ ] Manager-level socket.io events (`socket.io.on('reconnect_attempt')` etc.) — not planned unless needed.
-- [ ] Browser test run (with the release stage).
-- [ ] `types/client.d.ts`.
+- [x] Browser test run (stage 7).
+- [x] `types/client.d.ts`.
 
 ## Stage 5 — HTTP transport
 
@@ -157,18 +159,38 @@ goes into the library.
       middle of it) used to end the session.
 - [ ] Client-side throughput in Node is bound by the built-in WebSocket (undici); browsers are
       not affected. Revisit if Node clients (bots, services) need more.
-- [ ] Expose the reason of a session loss on the client (`WELCOME.reason`: expired / overflow /
-      unknown ...) for logging, e.g. `socket.lostReason` after a `connect` with `recovered: false`.
+- [x] Client `socket.lostReason`: `WELCOME.reason` or the server's CLOSE reason, set with the
+      `connect` that has `recovered: false` after a loss (stage 7).
 
 ## Stage 7 — Release 0.x
 
-- [ ] `README.md` (quick start, API, guarantees, differences from socket.io), migration guide
-      from socket.io (API mapping table, semantic differences: server `disconnect`, `suspend/resume`,
-      `request()`/`FAIL`, sessions), examples (chat, RPC, mobile-friendly reconnect).
-- [ ] Packaging: `exports` for `dxsocket` (server) and `dxsocket/client`, browser-ready ESM build
-      plus a single-file IIFE for `<script>`, `.d.ts`, `LICENSE`, `CHANGELOG.md`.
-- [ ] CI (GitHub Actions): tests on supported Node versions, browser smoke test.
-- [ ] Publish to npm.
+- [x] `README.md` (why, quick start, guide, options, deployment with nginx, differences),
+      `MIGRATION.md` (semantic changes, server/client API mapping tables, checklist),
+      `examples/chat` (rooms, RPC with `RemoteError`, `recovered`/`lostReason`, offline queue).
+- [x] Packaging: `exports` with `types` for `dxsocket` and `dxsocket/client`, `dxsocket/dist/*`;
+      `scripts/build.js` (zero-dependency concatenating bundler with checks) →
+      `dist/dxsocket.mjs` and `dist/dxsocket.js` (classic script, global `dxsocket`; not `io`,
+      so it can coexist with socket.io's client during a migration); `prepack` builds and tests;
+      `CHANGELOG.md`; version 0.1.0. Checked by installing the packed tarball into a clean project.
+- [x] Hand-written `types/{shared,server,client}.d.ts`, compile-checked by
+      `test/types/usage.ts` (`cd bench && npm run typecheck`).
+- [x] Real browsers: `bench/browser.test.js` (Playwright; Chromium, Firefox, WebKit): RPC and
+      binary, transport reset mid-stream, connection dying while offline, WebSockets blocked
+      (HTTP + long polling), leaving the page (beacon + WebSocket CLOSE).
+- [x] socket.io and dxsocket on one HTTP server in either order: `bench/coexist.js`.
+- [x] CI (`.github/workflows/ci.yml`): tests + build + 30 s soak on Ubuntu/Windows × Node 22/24;
+      type check and coexistence; browsers.
+- [x] Found in browsers: WebKit does not deliver a WebSocket CLOSE sent during unload, and a
+      closing beacon for an expired session created a phantom session on the server. Protocol
+      fix (§3.3 "Closing batches", §8.2): a closing batch that fails to resume never creates a
+      session (`204`); clients send the beacon on `pagehide` always, before the WebSocket CLOSE.
+- [ ] Repository URL / homepage / bugs in `package.json` (needs the public repository).
+- [ ] Minified bundle (needs a minifier; dev-only) — gzip of the current bundle is ~18 KB.
+- [ ] Typed events (generics like socket.io's `Server<ListenEvents, EmitEvents>`) — later.
+- [ ] Playwright's `page.close()` does not run unload handlers to completion in Firefox (and is
+      flaky in Chromium), so tab closing is tested by navigating away; check real tab closing
+      manually on phones during the Talkvio migration.
+- [ ] Publish to npm (by the maintainer).
 
 ## Stage 8 — Talkvio migration (first consumer)
 

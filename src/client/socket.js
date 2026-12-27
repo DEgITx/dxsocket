@@ -125,6 +125,14 @@ export class Socket extends Emitter {
   connected = false;
   /** Whether the last `connect` restored the previous session (state on the server preserved). */
   recovered = false;
+  /**
+   * Why the previous session was lost, set with a `connect` that has `recovered === false`
+   * after a loss: `WELCOME.reason` (`expired`, `overflow`, `unknown`, `mismatch`,
+   * `rejected`) or the reason of the server's CLOSE (e.g. `server shutting down`).
+   * `undefined` on the first connect, after a recovery and after `disconnect()`.
+   * @type {string | undefined}
+   */
+  lostReason = undefined;
   /** Namespace. */
   nsp;
 
@@ -150,6 +158,9 @@ export class Socket extends Emitter {
   #established = false;
   /** A `connect` was emitted in the current session (for `recovered`). */
   #connectedOnce = false;
+  /** Reason of a session loss, until the next `connect` reports it in `lostReason`. */
+  /** @type {string | undefined} */
+  #lostPending = undefined;
   /** Incremented whenever the session is reset; stale HTTP responses are ignored. */
   #epoch = 0;
   #outSeq = 0;
@@ -521,6 +532,8 @@ export class Socket extends Emitter {
     this.id = /** @type {string} */ (this.#sid);
     if (was) return;
     this.recovered = restored && this.#connectedOnce;
+    this.lostReason = this.recovered ? undefined : this.#lostPending;
+    this.#lostPending = undefined;
     this.#connectedOnce = true;
     this.#lifecycle('connect');
   }
@@ -538,7 +551,10 @@ export class Socket extends Emitter {
       return null;
     }
     const restored = this.#established && w.sid === this.#sid;
-    if (w.sid !== this.#sid) this.#resetSession();
+    if (w.sid !== this.#sid) {
+      if (this.#established) this.#lostPending = typeof w.reason === 'string' ? w.reason : 'unknown';
+      this.#resetSession();
+    }
     if (w.ack > this.#outSeq) return null;
     this.#sid = w.sid;
     this.#token = w.token;
@@ -587,6 +603,7 @@ export class Socket extends Emitter {
       return;
     }
     // Session terminated by the server for another reason: start a new one later.
+    this.#lostPending = reason || 'closed';
     this.#resetSession();
     this.#sid = this.#token = null;
     this.#ensureIds();
@@ -935,8 +952,9 @@ export class Socket extends Emitter {
   }
 
   /**
-   * Tells the server the session is over when no WebSocket is open. With `create` the server
-   * finishes creating the session first (concurrent creates are serialized), then closes it.
+   * Tells the server the session is over with a closing HTTP batch. With `create` the server
+   * finishes creating the session first (concurrent creates are serialized), then closes it;
+   * without it, a session that is already gone is not recreated (PROTOCOL.md §3.3).
    * @param {boolean} beacon use navigator.sendBeacon (page unload)
    */
   #sendCloseOverHttp(beacon) {
@@ -1097,6 +1115,8 @@ export class Socket extends Emitter {
   #endSession() {
     this.#epoch++;
     this.#stopHttp();
+    this.#lostPending = undefined;
+    this.lostReason = undefined;
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const p of pending) {
@@ -1186,9 +1206,12 @@ export class Socket extends Emitter {
       if (wasConnected) this.#lifecycle('disconnect', 'transport close');
       return;
     }
-    // Leaving for good: free the session on the server right away.
+    // Leaving for good: free the session on the server right away. Browsers do not reliably
+    // deliver WebSocket frames during unload, so a beacon goes too, and first: a send on a
+    // WebSocket of a closing page can abort the handler (Firefox). A closing batch for a session
+    // that is already closed does nothing (PROTOCOL.md §3.3, §8.2).
+    if (this.#sessionMayExist()) this.#sendCloseOverHttp(true);
     if (this.#ws && this.#welcomed) this.#rawSend([T.CLOSE, CloseCode.NORMAL, '']);
-    else if (this.#sessionMayExist()) this.#sendCloseOverHttp(true);
   };
 
   #onProbeEvent = () => this.probe();

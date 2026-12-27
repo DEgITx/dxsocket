@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dxsocket chat</title>
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; max-width: 40rem; margin: 0 auto; padding: 1rem; }
+  #log { height: 60vh; overflow-y: auto; border: 1px solid #ccc; padding: .5rem; }
+  #log p { margin: .2rem 0; }
+  .sys { color: #777; font-style: italic; }
+  form { display: flex; gap: .5rem; margin-top: .5rem; }
+  input { flex: 1; font: inherit; padding: .4rem; }
+  #status { font-size: .9rem; color: #555; }
+</style>
+<p id="status">connecting…</p>
+<div id="log"></div>
+<form id="form"><input id="text" autocomplete="off" placeholder="Message"><button>Send</button></form>
+<script type="module">
+  import { io, RemoteError } from '/dxsocket.mjs';
+
+  const name = localStorage.name || (localStorage.name = prompt('Your name') || 'guest');
+  const socket = io({ auth: { name } });
+  const log = document.getElementById('log');
+  const status = document.getElementById('status');
+
+  const line = (text, cls) => {
+    const p = document.createElement('p');
+    p.textContent = text;
+    if (cls) p.className = cls;
+    log.append(p);
+    log.scrollTop = log.scrollHeight;
+  };
+  const show = (m) => line(`${m.from}: ${m.text}`);
+  const updateStatus = () => {
+    const queued = socket.bufferedCount ? `, ${socket.bufferedCount} unconfirmed` : '';
+    status.textContent = `${socket.connected ? `online via ${socket.transport}` : 'offline'}${queued}`;
+  };
+
+  socket.on('connect', async () => {
+    updateStatus();
+    if (socket.recovered) return line('reconnected — nothing missed', 'sys');
+    if (socket.lostReason) line(`session lost (${socket.lostReason}), reloading`, 'sys');
+    log.replaceChildren();
+    for (const m of await socket.request('history')) show(m);
+  });
+  socket.on('disconnect', (reason) => { updateStatus(); line(`offline: ${reason}`, 'sys'); });
+  socket.on('connect_error', (err) => line(`cannot connect: ${err.message}`, 'sys'));
+  socket.on('message', show);
+  socket.on('presence', (p) => line(`${p.name} ${p.online ? 'joined' : 'left'}`, 'sys'));
+  setInterval(updateStatus, 1000);
+
+  document.getElementById('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('text');
+    const text = input.value;
+    input.value = '';
+    try {
+      await socket.request('say', text); // queued while offline, delivered once
+    } catch (err) {
+      line(err instanceof RemoteError ? `not sent: ${err.message}` : `failed: ${err.message}`, 'sys');
+    }
+    updateStatus();
+  });
+</script>
+</html>
