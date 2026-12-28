@@ -394,3 +394,29 @@ describe('reconnection and recovery', () => {
     assert.equal(s.lostReason, 'server shutting down');
   });
 });
+
+describe('answers and session loss', () => {
+  test('a late answer of a lost session does not answer a request of the new one', async () => {
+    await setup();
+    const s = client();
+    const release = {};
+    s.handle('q', (x) => new Promise((resolve, reject) => (release[x] = { resolve, reject })));
+    for (const [n, settle] of [['resolve', (r) => r.resolve('stale')], ['reject', (r) => r.reject(new RemoteError('stale'))]]) {
+      let socket = s.connected ? [...env.io.sockets.sockets.values()][0] : await nextConnection();
+      const old = socket.request('q', `old-${n}`);
+      old.catch(() => {});
+      await waitFor(() => release[`old-${n}`]);
+      const next = nextConnection();
+      socket._session.terminate(3, 'policy');
+      await assert.rejects(old, SessionLostError);
+      socket = await next;
+      const fresh = socket.request('q', `new-${n}`); // the same seq as the old request
+      await waitFor(() => release[`new-${n}`]);
+      settle(release[`old-${n}`]);
+      await sleep(50);
+      release[`new-${n}`].resolve('fresh');
+      assert.equal(await fresh, 'fresh');
+      await waitFor(() => s.connected);
+    }
+  });
+});

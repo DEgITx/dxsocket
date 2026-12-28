@@ -1,5 +1,6 @@
 import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { connect } from 'node:net';
 import { RawClient, newId, sleep, startServer } from './helpers/raw-client.js';
 import { T } from '../src/shared/constants.js';
 import { RemoteError, SessionLostError, TimeoutError } from '../src/server/index.js';
@@ -497,5 +498,54 @@ describe('sessions', () => {
     env = null;
     assert.deepEqual(await c.next(), [T.CLOSE, 1, 'server shutting down']);
     await closing;
+  });
+});
+
+describe('data in the same packet as the upgrade request', () => {
+  /** Sends the upgrade request and one masked text frame in a single write. */
+  function upgradeWith(port, text) {
+    const payload = Buffer.from(text); // the mask is zero
+    const sock = connect(port, '127.0.0.1');
+    sock.on('error', () => {});
+    let received = '';
+    sock.on('data', (d) => (received += d.toString('latin1')));
+    sock.write(Buffer.concat([
+      Buffer.from('GET /dxsocket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
+        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+        'Sec-WebSocket-Protocol: dxsocket.1\r\n\r\n'),
+      Buffer.from([0x81, 0x80 | payload.length, 0, 0, 0, 0]),
+      payload,
+    ]));
+    return { sock, received: () => received };
+  }
+
+  for (const [name, text] of [['malformed message', 'x'], ['message before HELLO', '[6,0]'], ['bad HELLO', '[0,{"ns":1}]']]) {
+    test(`${name}: only that connection is closed`, async () => {
+      const srv = await startServer();
+      try {
+        const c = upgradeWith(srv.port, text);
+        await new Promise((r) => c.sock.on('close', r));
+        assert.match(c.received(), /^HTTP\/1\.1 101 /);
+        const ok = await RawClient.connect(srv.url);
+        assert.equal((await ok.hello())[0], T.WELCOME);
+        assert.deepEqual(srv.errors, []);
+      } finally {
+        await srv.close();
+      }
+    });
+  }
+
+  test('HELLO is processed', async () => {
+    const srv = await startServer();
+    try {
+      const connected = new Promise((r) => srv.io.once('connection', r));
+      const c = upgradeWith(srv.port, '[0,{}]');
+      await connected;
+      await sleep(20);
+      assert.match(c.received(), /"resumed":false/);
+      c.sock.destroy();
+    } finally {
+      await srv.close();
+    }
   });
 });

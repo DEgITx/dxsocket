@@ -22,6 +22,20 @@ First public release.
 
 ### Fixed before release
 
+- **Security:** WebSocket data that arrived in the same packet as the upgrade request was processed
+  too early; an invalid message there crashed the server process.
+- HTTP transport: `auth` was only sent while creating a session, so when a resume failed (session
+  expired, server restarted) the middlewares refused the new session and the client stopped
+  reconnecting. It is now sent with every request (PROTOCOL.md §4.1).
+- HTTP transport: a request whose resume failed was held for up to `wait` ms before the client
+  learned about the loss. It is now answered at once (PROTOCOL.md §3.3).
+- Long polling stopped after a session loss while `connected` stayed `true`. It now goes on in the
+  new session, and the loss is reported: `disconnect` (`session lost`), then `connect` with
+  `recovered === false` and `lostReason`.
+- Client: the answer of a slow request handler could be sent after a session loss and answer a
+  different request of the new session. Such answers are dropped (PROTOCOL.md §4.5).
+- Server: if creating a session failed while several requests with the same `sid` waited for it,
+  each of them created a session, and all but one were never released.
 - **Security:** `socket.id` was the session id, which the client may choose, and every socket is in
   the room named by its id: a client could join any room whose name looks like an id (UUIDs,
   database ids). The server now always generates `socket.id` itself and sends it as `WELCOME.id`;

@@ -150,7 +150,8 @@ any message of the batch is processed.
 **Failed resume.** When the response's `WELCOME` has `resumed: false` with a `reason` (the
 session named by `HELLO` is gone and a new one was created), the server MUST NOT process the
 messages of the batch: their seqs belong to the lost session. The client re-sequences and resends
-them in the new session (§8.3).
+them in the new session (§8.3). For the same reason the server MUST treat `HELLO.ack` as `0`, and it
+MUST respond at once, ignoring `wait`, so that the client learns about the loss without delay.
 
 **Closing batches.** A batch that contains `CLOSE` and whose `HELLO` resumes a session (no
 `create`) never creates one: if the resume fails, the server MUST NOT create a new session (no
@@ -222,7 +223,7 @@ Starts every WebSocket transport and every HTTP request.
 | Field | Meaning |
 |---|---|
 | `ns` | Namespace, default `"/"`. A session belongs to exactly one namespace. |
-| `auth` | Arbitrary JSON value for application authentication (middleware). Optional. |
+| `auth` | Arbitrary JSON value for application authentication (middleware). Optional. A client that uses it SHOULD send it in every `HELLO`, on both transports, also when resuming: if the resume fails, the server creates a new session and authenticates it with this value. Closing batches (§3.3) do not need it. |
 | `sid`, `token` | The session to resume, or — with `create` — the session to create. |
 | `create` | `true`: the client generated `sid`/`token` itself (§5.3) and asks the server to create the session if it does not exist yet. |
 | `ack` | Last seq the client accepted from the server in this session (`0` if none). |
@@ -300,6 +301,9 @@ The client MUST NOT reconnect automatically after `ERROR`; the application decid
 - A receiver that has no handler for a `REQUEST` MUST answer with `FAIL` `NO_HANDLER` instead of
   staying silent, so the requester fails fast instead of waiting for its timeout.
 - An answer for an unknown or already timed-out request is silently dropped by the receiver.
+- An answer belongs to the session in which the request was received. If that session has ended
+  before the handler finished, the answer MUST be dropped and never sent in a later session, where
+  the same `reqSeq` names a different request.
 - Request timeouts are local to the requester and are not signalled on the wire.
 
 ### 4.6 VOLATILE (5)
@@ -372,7 +376,9 @@ On `HELLO`:
 
 1. **No `sid`** → create a session with server-generated `sid`/`token` (`resumed: false`).
 2. **`sid` with `create`, sid unknown** → create the session with the client's `sid`/`token`
-   (`resumed: false`). The server MUST validate the format (§5.3).
+   (`resumed: false`). The server MUST validate the format (§5.3). If creating is asynchronous
+   (middlewares), other `HELLO`s with this `sid` MUST wait for it; if it fails, they are processed
+   one at a time, so that there is never more than one session with the same `sid`.
 3. **`sid` known** → compare `token` in constant time and compare `ns`; check that `HELLO.ack`
    is `≤` the highest seq the server has sent. Any mismatch → create a new session with
    server-generated `sid`/`token`, `reason: "mismatch"`. Otherwise attach (`resumed: true`).
@@ -533,7 +539,9 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
    processing (§3.3), or failed at the network level so quickly that it most likely never reached
    the server (implementation-defined threshold, recommended 1 s).
 4. Reports the new session to the application (`connect` with `recovered = false`) so it can
-   re-synchronise its state (e.g. log in again, re-join rooms).
+   re-synchronise its state (e.g. log in again, re-join rooms). This includes a loss discovered
+   while the client was connected (long polling): it is reported as a disconnection followed by a
+   new connection. Long polling then continues in the new session.
 
 ### 8.4 Choosing a transport (non-normative, for clients that implement HTTP)
 

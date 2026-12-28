@@ -9,7 +9,8 @@ export interface ClientOptions {
   path?: string;
   /**
    * Sent with every connection attempt (`HELLO.auth`) and checked by the server middlewares when
-   * a session is created. A function is called on each attempt (fresh tokens).
+   * a session is created, also with every HTTP request. A function is called each time (fresh
+   * tokens).
    */
   auth?: unknown | (() => unknown | Promise<unknown>) | ((cb: (auth: unknown) => void) => void);
   /** Extra query parameters of the endpoint URL. */
@@ -91,7 +92,7 @@ export class Socket extends Emitter {
   on(event: 'connect', fn: () => void): this;
   /** Connection refused by the server (middleware: `err.message`, `err.data`) or attempt failed. */
   on(event: 'connect_error', fn: (err: Error & { data?: unknown }) => void): this;
-  /** The transport went away (`transport close`, `ping timeout`, ...) or the session ended (`io server disconnect`, `io client disconnect`). */
+  /** The transport went away (`transport close`, `ping timeout`, ...) or the session ended (`io server disconnect`, `io client disconnect`, `session lost`). */
   on(event: 'disconnect', fn: (reason: string) => void): this;
   /** Incoming event; the last argument is an ack callback when the server sent a request. */
   on(event: string, fn: (...args: any[]) => void): this;

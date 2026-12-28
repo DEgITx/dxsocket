@@ -176,7 +176,7 @@ polling is used only after repeated WebSocket failures. `transports: ['websocket
 | `socket.on(ev, (...args, cb) => ...)` | same; or `socket.handle(name, fn)` |
 | `socket.onAny` & co. | same (does not answer requests, see the server table) |
 | `socket.sendBuffer` | `socket.bufferedCount` |
-| `connect`, `connect_error`, `disconnect` events | same; `disconnect` reasons: `io server disconnect`, `io client disconnect`, `ping timeout`, `transport close`, `transport error`, or the server's close reason |
+| `connect`, `connect_error`, `disconnect` events | same; `disconnect` reasons: `io server disconnect`, `io client disconnect`, `ping timeout`, `transport close`, `transport error`, `session lost` (found out while long polling; a `connect` with `recovered === false` follows), or the server's close reason |
 | `socket.io.on('reconnect_attempt' \| 'reconnect' \| ...)` (Manager) | — (use `connect_error` / `connect`) |
 | — | `socket.probe()`: check the connection now (app returned to the foreground) |
 

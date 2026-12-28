@@ -286,3 +286,41 @@ describe('HTTP transport', () => {
     assert.equal(denied.headers.get('access-control-allow-origin'), null);
   });
 });
+
+describe('concurrent creation of one session', () => {
+  test('several requests waiting for a creation that fails create one session', async () => {
+    await setup({ sessionTimeout: 100, pingInterval: 50, pingTimeout: 50 });
+    let calls = 0;
+    env.io.use((socket, next) => {
+      const err = calls++ === 0 ? new Error('temporary') : undefined;
+      setTimeout(() => next(err), 30);
+    });
+    let connections = 0;
+    env.io.on('connection', () => connections++);
+    const { sid, token } = ids();
+    const results = await Promise.all(Array.from({ length: 4 }, () =>
+      post([[T.HELLO, { sid, token, create: true }]])));
+    assert.equal(results.filter((r) => r.msgs[0][0] === T.ERROR).length, 1);
+    assert.equal(results.filter((r) => r.msgs[0][1].resumed === false).length, 1);
+    assert.equal(connections, 1);
+    assert.equal(env.io.sockets.sockets.size, 1);
+    await sleep(500);
+    assert.equal(env.io.sockets.sockets.size, 0); // nothing is left after the expiry
+  });
+});
+
+describe('failed resume', () => {
+  test('is answered at once, with the messages of the new session from seq 1', async () => {
+    await setup();
+    env.io.on('connection', (socket) => socket.emit('hi', 1));
+    env.io.handle('r', () => assert.fail('must not be processed'));
+    for (const batch of [[], [[T.REQUEST, 9, 'r']]]) {
+      const t0 = Date.now();
+      const r = await post([[T.HELLO, { ...ids(), ack: 5, wait: 5000 }], ...batch]);
+      assert.ok(Date.now() - t0 < 1000);
+      assert.equal(r.msgs[0][1].resumed, false);
+      assert.equal(r.msgs[0][1].reason, 'unknown');
+      assert.deepEqual(r.msgs.slice(1), [[T.EVENT, 1, 'hi', 1]]);
+    }
+  });
+});

@@ -16,7 +16,8 @@ const emitLocal = Emitter.prototype.emit;
  * @typedef {object} ClientOptions
  * @property {string} [path] server endpoint path, default "/dxsocket"
  * @property {unknown | (() => unknown | Promise<unknown>) | ((cb: (auth: unknown) => void) => void)} [auth]
- *   sent in HELLO.auth on every connection attempt; a function is called each time
+ *   sent in HELLO.auth on every connection attempt and with every HTTP request; a function is
+ *   called each time
  * @property {Record<string, string>} [query] extra query parameters of the endpoint URL
  * @property {boolean} [autoConnect] connect immediately, default true
  * @property {boolean} [reconnection] default true
@@ -272,7 +273,8 @@ export class Socket extends Emitter {
   #httpRetryTimer = null;
   #httpFailures = 0;
   #pollMode = false;
-  #polling = false;
+  /** The long poll in flight. @type {AbortController | null} */
+  #poller = null;
 
   // API state
   /** @type {Function[]} */
@@ -524,16 +526,19 @@ export class Socket extends Emitter {
       this.#listen(false);
       return;
     }
-    const o = this.#opts;
     const n = this.#attempts++;
-    const delay = immediate
-      ? 0
-      : Math.min(o.reconnectionDelayMax, o.reconnectionDelay * 2 ** n) *
-        (1 - Math.random() * o.randomizationFactor);
+    const delay = immediate ? 0 : this.#backoff(n);
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
       if (this.#active && !this.#ws) this.#open();
     }, delay);
+  }
+
+  /** @param {number} attempt */
+  #backoff(attempt) {
+    const o = this.#opts;
+    return Math.min(o.reconnectionDelayMax, o.reconnectionDelay * 2 ** attempt) *
+      (1 - Math.random() * o.randomizationFactor);
   }
 
   #clearReconnect() {
@@ -628,6 +633,14 @@ export class Socket extends Emitter {
    * @param {boolean} restored the session existed before this WELCOME
    */
   #setConnected(via, restored) {
+    if (this.connected && !this.#connectedOnce) {
+      // The session was replaced while we were connected (long polling): report the loss.
+      const epoch = this.#epoch;
+      this.#via = null;
+      this.connected = false;
+      this.#lifecycle('disconnect', 'session lost');
+      if (epoch !== this.#epoch) return; // disconnect() in the handler
+    }
     const was = this.connected;
     this.#via = via;
     this.connected = true;
@@ -711,6 +724,7 @@ export class Socket extends Emitter {
     this.#resetSession();
     this.#sid = this.#token = null;
     this.#ensureIds();
+    if (this.#pollMode) this.#httpRetryAfter(this.#backoff(0)); // long polling reconnects by itself
     if (wasConnected) this.#lifecycle('disconnect', reason || 'io server disconnect');
     this.#scheduleReconnect(false);
   }
@@ -796,32 +810,36 @@ export class Socket extends Emitter {
   }
 
   #onRequest(seq, name, args) {
+    const epoch = this.#epoch; // an answer is only valid in the session of its request
     const handler = RESERVED_EVENTS.has(name) ? undefined : this.#handlers.get(name);
     if (handler) {
       let result;
       try {
         result = handler.apply(this, args);
       } catch (err) {
-        this.#failRequest(seq, err);
+        this.#failRequest(epoch, seq, err);
         return;
       }
       if (result && typeof result.then === 'function') {
-        result.then((v) => this.#reply(seq, v === undefined ? [] : [v]), (err) => this.#failRequest(seq, err));
+        result.then(
+          (v) => this.#reply(epoch, seq, v === undefined ? [] : [v]),
+          (err) => this.#failRequest(epoch, seq, err),
+        );
       } else {
-        this.#reply(seq, result === undefined ? [] : [result]);
+        this.#reply(epoch, seq, result === undefined ? [] : [result]);
       }
       return;
     }
     // onAny() listeners observe; they do not answer requests (NO_HANDLER without a listener)
     if (RESERVED_EVENTS.has(name) || !this.hasListeners(name)) {
-      this.#sendAnswer(T.FAIL, [seq, { code: FailCode.NO_HANDLER, message: `no handler for "${name}"` }]);
+      this.#sendAnswer(epoch, T.FAIL, [seq, { code: FailCode.NO_HANDLER, message: `no handler for "${name}"` }]);
       return;
     }
     let answered = false;
     const ack = (...reply) => {
       if (answered) return;
       answered = true;
-      this.#reply(seq, reply);
+      this.#reply(epoch, seq, reply);
     };
     try {
       for (const fn of this.#any) fn.call(this, name, ...args, ack);
@@ -831,28 +849,34 @@ export class Socket extends Emitter {
     }
   }
 
-  #reply(seq, args) {
+  #reply(epoch, seq, args) {
     try {
-      this.#sendAnswer(T.REPLY, [seq, ...args]);
+      this.#sendAnswer(epoch, T.REPLY, [seq, ...args]);
     } catch (err) {
       this.#report(err);
-      this.#sendAnswer(T.FAIL, [seq, { code: FailCode.INTERNAL, message: 'reply could not be sent' }]);
+      this.#sendAnswer(epoch, T.FAIL, [seq, { code: FailCode.INTERNAL, message: 'reply could not be sent' }]);
     }
   }
 
-  #failRequest(seq, err) {
+  #failRequest(epoch, seq, err) {
     if (err instanceof RemoteError) {
       const failure = { code: FailCode.APP, message: err.message };
       if (err.data !== undefined) failure.data = err.data;
-      this.#sendAnswer(T.FAIL, [seq, failure]);
+      this.#sendAnswer(epoch, T.FAIL, [seq, failure]);
       return;
     }
     this.#report(err);
-    this.#sendAnswer(T.FAIL, [seq, { code: FailCode.INTERNAL, message: 'internal error' }]);
+    this.#sendAnswer(epoch, T.FAIL, [seq, { code: FailCode.INTERNAL, message: 'internal error' }]);
   }
 
-  #sendAnswer(type, values) {
-    if (!this.#active && !this.#ws) return;
+  /**
+   * @param {number} epoch of the session in which the request was received: in a later one the same
+   *   seq names another request, so the answer is dropped (PROTOCOL.md §4.5)
+   * @param {number} type REPLY or FAIL
+   * @param {unknown[]} values
+   */
+  #sendAnswer(epoch, type, values) {
+    if (epoch !== this.#epoch || (!this.#active && !this.#ws)) return;
     this.#sendReliable(type, prepareTail(values));
   }
 
@@ -915,8 +939,7 @@ export class Socket extends Emitter {
 
   /** Keeps one long poll in flight while in fallback mode. */
   #poll() {
-    if (!this.#pollMode || this.#polling || this.#httpRetryTimer || !this.#httpUsable()) return;
-    this.#polling = true;
+    if (!this.#pollMode || this.#poller || this.#httpRetryTimer || !this.#httpUsable()) return;
     // Until a response has told us we are connected, ask for an immediate answer: a long poll
     // of a session with nothing to deliver would delay `connect` by a whole pingInterval.
     this.#httpSend([], this.connected ? this.#pingInterval : 0, true);
@@ -929,17 +952,16 @@ export class Socket extends Emitter {
    */
   async #httpSend(entries, wait, isPoll) {
     const epoch = this.#epoch;
-    const wasSent = entries.map((e) => e.sent);
-    for (const e of entries) {
-      e.inFlight = true;
-      e.sent = true;
-    }
+    /** `sent` of the entries before this request. @type {boolean[] | null} */
+    let wasSent = null;
+    for (const e of entries) e.inFlight = true;
     const startedAt = Date.now();
     /** The server cannot have processed the batch. */
     let notDelivered = false;
     this.#httpInFlight++;
     const ctrl = new AbortController();
     this.#httpControllers.add(ctrl);
+    if (isPoll) this.#poller = ctrl;
     // Limits the time without progress, not the whole transfer (PROTOCOL.md §3.3 "Timeouts").
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
@@ -950,12 +972,15 @@ export class Socket extends Emitter {
     abortAfter(wait + this.#opts.timeout);
     let ok = false;
     try {
+      // Also when resuming: if the session is gone, the server authenticates a new one with it.
+      const auth = await this.#resolveAuth();
+      if (epoch !== this.#epoch) return; // the entries belong to the new session now
+      if (ctrl.signal.aborted) throw new Error('aborted');
       const hello = this.#hello();
       hello.wait = wait;
-      if (this.#create) {
-        const auth = await this.#resolveAuth();
-        if (auth !== undefined) hello.auth = auth;
-      }
+      if (auth !== undefined) hello.auth = auth;
+      wasSent = entries.map((e) => e.sent);
+      for (const e of entries) e.sent = true;
       const { body, binary } = encodeBatch([JSON.stringify([T.HELLO, hello]), ...entries.map(encodedEntry)]);
       abortAfter(wait + this.#opts.timeout + byteLength(body) / HTTP_MIN_UPLOAD_RATE);
       const res = await globalThis.fetch(this.#httpUrl, {
@@ -980,10 +1005,10 @@ export class Socket extends Emitter {
       if (err?.name !== 'AbortError' && Date.now() - startedAt < HTTP_FAST_FAIL) notDelivered = true;
     } finally {
       clearTimeout(timer);
-      if (notDelivered && epoch === this.#epoch) entries.forEach((e, i) => (e.sent = wasSent[i]));
+      if (notDelivered && wasSent && epoch === this.#epoch) entries.forEach((e, i) => (e.sent = wasSent[i]));
       this.#httpControllers.delete(ctrl);
       this.#httpInFlight--;
-      if (isPoll) this.#polling = false;
+      if (this.#poller === ctrl) this.#poller = null;
       if (epoch === this.#epoch) {
         for (const e of entries) e.inFlight = false;
         if (ok) {
@@ -997,6 +1022,11 @@ export class Socket extends Emitter {
         } else if (this.#active) {
           this.#onHttpFailure();
         }
+      } else {
+        // The session was replaced meanwhile, maybe by this very response: go on in the new one.
+        if (ok) this.#httpFailures = 0;
+        this.#kickHttp();
+        this.#poll();
       }
     }
   }
@@ -1018,10 +1048,14 @@ export class Socket extends Emitter {
     const r = this.#applyWelcome(w);
     if (!r) return false;
     for (const e of entries) e.inFlight = false;
+    if (this.#pollMode && !this.#welcomed && this.#active) {
+      const epoch = this.#epoch;
+      this.#setConnected('http', r.restored);
+      if (epoch !== this.#epoch) return true; // disconnect() in a handler
+    }
     for (let i = 1; i < msgs.length; i++) {
       if (!this.#onSessionMessage(msgs[i], true)) return true;
     }
-    if (this.#pollMode && !this.#welcomed && this.#active) this.#setConnected('http', r.restored);
     if (w.more) this.#httpSend([], 0, false);
     return true;
   }
@@ -1060,7 +1094,7 @@ export class Socket extends Emitter {
     if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
     this.#httpRetryTimer = null;
     this.#pollMode = false;
-    this.#polling = false;
+    this.#poller = null;
     this.#httpFailures = 0;
   }
 
@@ -1173,6 +1207,7 @@ export class Socket extends Emitter {
    */
   #resetSession() {
     this.#epoch++;
+    this.#poller = null; // a poll of the old session is of no use
     const keep = [];
     const dropped = [];
     for (let i = this.#outHead; i < this.#out.length; i++) {

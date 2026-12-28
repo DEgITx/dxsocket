@@ -100,14 +100,18 @@ export async function handleHttp(server, req, res) {
       session.receiveHttp(m);
     }
 
-    await hold(session, h.ack, requests, Math.min(h.wait, opts.httpWaitMax), () => gone, res);
+    // The ack of a lost session says nothing about the new one, and the client has to learn about
+    // the loss at once.
+    const ack = isNew ? 0 : h.ack;
+    const wait = reason ? 0 : Math.min(h.wait, opts.httpWaitMax);
+    await hold(session, ack, requests, wait, () => gone, res);
     if (gone) return;
 
     const welcome = session.welcome(resumed, reason);
     /** @type {import('./packet.js').Packet[]} */
     let packets = [];
     if (!session.closed) {
-      const out = session.outboundAfter(h.ack, opts.maxPayload);
+      const out = session.outboundAfter(ack, opts.maxPayload);
       packets = out.packets;
       if (out.more) welcome.more = true;
     }

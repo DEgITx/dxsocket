@@ -117,7 +117,12 @@ export class Server {
   #ownsHttpServer = false;
   #closed = false;
 
-  #onUpgrade = (req, socket, head) => this.#handleUpgrade(req, socket, head);
+  #onUpgrade = (req, socket, head) => {
+    this.#handleUpgrade(req, socket, head).catch((err) => {
+      this._reportError(err, null, 'upgrade');
+      socket.destroy();
+    });
+  };
   /** @type {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void} */
   #onRequest = () => {};
   #restoreRequestListeners = () => {};
@@ -462,8 +467,10 @@ export class Server {
     if (!nsp) return { refused: { message: 'Invalid namespace' } };
 
     if (h.sid) {
-      const creating = this.#creating.get(h.sid);
-      if (creating) await creating;
+      // A loop: when a creation fails, the first of the waiting HELLOs starts another one, and the
+      // rest have to wait for that too, or they would create several sessions with one sid.
+      let creating;
+      while ((creating = this.#creating.get(h.sid))) await creating;
     }
     if (!alive() || this.#closed) return null;
 

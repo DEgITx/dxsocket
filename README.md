@@ -249,7 +249,7 @@ Client (`io(url, options)`) — see [types/client.d.ts](types/client.d.ts):
 | option | default | |
 |---|---|---|
 | `path` | `/dxsocket` | endpoint path |
-| `auth` | — | object or (async) function, sent on every connection attempt |
+| `auth` | — | object or (async) function, sent on every connection attempt and with every HTTP request |
 | `query` | — | extra URL query parameters |
 | `autoConnect` | `true` | |
 | `reconnection`, `reconnectionAttempts` | `true`, `Infinity` | |

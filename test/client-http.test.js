@@ -235,3 +235,152 @@ describe('client over HTTP', { timeout: 10000 }, () => {
     assert.equal(s.bufferedCount, 0);
   });
 });
+
+describe('session loss over HTTP', { timeout: 10000 }, () => {
+  /** Ends every session the way expiry does: the client is not told. */
+  const expireAll = () => {
+    for (const s of [...env.io.sockets.sockets.values()]) s._session.terminate(null, 'session timeout', 'expired');
+  };
+  const record = (s) => {
+    const log = [];
+    s.on('connect', () => log.push(`connect ${s.recovered} ${s.lostReason}`));
+    s.on('disconnect', (reason) => log.push(`disconnect ${reason}`));
+    return log;
+  };
+
+  test('long polling goes on in the new session and the loss is reported', async () => {
+    env = await startServer({ ackDelay: 10 });
+    env.io.on('connection', (socket) => socket.emit('hi'));
+    const s = client({ WebSocket: BlockedWebSocket, pollAfter: 1 });
+    const log = record(s);
+    const got = [];
+    s.on('hi', () => log.push('hi'));
+    s.on('push', (x) => got.push(x));
+    await waitFor(() => log.includes('hi'));
+    const id = s.id;
+    await sleep(50);
+    log.length = 0;
+    expireAll();
+    // the application emits nothing: only the long poll can find out
+    await waitFor(() => log.includes('hi'));
+    assert.deepEqual(log, ['disconnect session lost', 'connect false expired', 'hi']);
+    assert.notEqual(s.id, id);
+    for (let i = 0; i < 3; i++) {
+      env.io.emit('push', i);
+      await waitFor(() => got.length === i + 1);
+    }
+    assert.deepEqual(got, [0, 1, 2]);
+    assert.equal(env.io.sockets.sockets.size, 1);
+  });
+
+  test('long polling reconnects after a CLOSE from the server, with backoff', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let connections = 0;
+    env.io.on('connection', () => connections++);
+    const s = client({ WebSocket: BlockedWebSocket, pollAfter: 1, reconnectionDelay: 200, reconnectionDelayMax: 200 });
+    const log = record(s);
+    await waitFor(() => s.connected);
+    await sleep(50);
+    log.length = 0;
+    for (const x of env.io.sockets.sockets.values()) x._session.terminate(3, 'policy');
+    const t0 = Date.now();
+    await waitFor(() => s.connected && log.length === 2);
+    assert.ok(Date.now() - t0 >= 80, 'not at once');
+    assert.deepEqual(log, ['disconnect policy', 'connect false policy']);
+    assert.equal(connections, 2);
+    const pushed = new Promise((r) => s.once('push', r));
+    env.io.emit('push', 1);
+    assert.equal(await pushed, 1);
+  });
+
+  test('disconnect() in the disconnect or connect handler stops everything', async () => {
+    for (const event of ['disconnect', 'connect']) {
+      env = await startServer({ ackDelay: 10 });
+      env.io.on('connection', (socket) => socket.emit('hi'));
+      const s = client({ WebSocket: BlockedWebSocket, pollAfter: 1 });
+      await waitFor(() => s.connected);
+      await sleep(50);
+      let after = 0;
+      s.once(event, () => {
+        s.on('hi', () => after++);
+        s.disconnect();
+      });
+      expireAll();
+      await waitFor(() => !s.active);
+      await sleep(100);
+      assert.equal(s.connected, false);
+      assert.equal(after, 0);
+      assert.equal(env.io.sockets.sockets.size, 0);
+      await env.close();
+      env = null;
+    }
+  });
+
+  test('auth is sent again, so the new session passes the middleware', async () => {
+    env = await startServer({ ackDelay: 10 });
+    env.io.use((socket, next) => next(socket.handshake.auth.token === 'ok' ? undefined : new Error('not authorized')));
+    env.io.handle('echo', (socket, x) => x);
+    const auth = async () => {
+      await sleep(5);
+      return { token: 'ok' };
+    };
+    const s = client({ WebSocket: BlockedWebSocket, pollAfter: 1, auth });
+    const log = record(s);
+    const errors = [];
+    s.on('connect_error', (e) => errors.push(e.message));
+    await waitFor(() => s.connected);
+    await sleep(50);
+    log.length = 0;
+    expireAll();
+    await waitFor(() => log.length === 2);
+    assert.deepEqual(log, ['disconnect session lost', 'connect false expired']);
+    assert.equal(await s.request('echo', 7), 7);
+    assert.equal(s.active, true);
+    assert.ok(!errors.includes('not authorized'));
+  });
+
+  test('a session replaced while auth is being resolved: the message is sent once in the new one', async () => {
+    env = await startServer({ ackDelay: 10 });
+    const got = [];
+    env.io.on('connection', (socket) => socket.on('n', (n) => got.push(n)));
+    let release;
+    let slow = false;
+    let calls = 0;
+    // the call for the HTTP batch hangs, the one for the WebSocket does not
+    const auth = () => {
+      if (!slow || calls++ > 0) return {};
+      return new Promise((r) => (release = () => r({})));
+    };
+    let blockUntil = null;
+    const dropped = [];
+    const s = client({
+      auth,
+      onDrop: (lost) => dropped.push(...lost),
+      WebSocket: class {
+        constructor(url, protocol) {
+          return new (slowWebSocket(blockUntil ?? 0))(url, protocol);
+        }
+      },
+    });
+    await waitFor(() => s.connected);
+    let openWs;
+    blockUntil = new Promise((r) => (openWs = r));
+    slow = true;
+    for (const x of [...env.io.sockets.sockets.values()]) {
+      const { ws } = x._session;
+      x._session.terminate(null, 'session timeout', 'expired');
+      ws.terminate();
+    }
+    await waitFor(() => !s.connected);
+    s.emit('n', 1);
+    await waitFor(() => release);
+    openWs();
+    await waitFor(() => s.connected);
+    release();
+    await waitFor(() => got.length === 1);
+    await sleep(100);
+    assert.deepEqual(got, [1]);
+    assert.deepEqual(dropped, []);
+    assert.equal(s.recovered, false);
+  });
+});

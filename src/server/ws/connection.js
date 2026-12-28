@@ -87,11 +87,12 @@ export class WebSocketConnection {
     this.#h = handlers;
     socket.setNoDelay(true);
     socket.setTimeout(0);
+    // Back into the stream: handlers must not run before the constructor returns.
+    if (head && head.length) socket.unshift(head);
     socket.on('data', (chunk) => this.#onData(chunk));
     socket.on('error', () => {});
     socket.on('end', () => socket.end());
     socket.on('close', () => this.#onSocketClose());
-    if (head && head.length) this.#onData(head);
   }
 
   /** Bytes queued for writing in the socket. */
