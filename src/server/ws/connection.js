@@ -2,6 +2,7 @@
 // No extensions are negotiated, so RSV bits must be zero.
 
 import { isUtf8 } from 'node:buffer';
+import { endianness } from 'node:os';
 import { WsCode } from '../../shared/constants.js';
 
 const OP_CONT = 0x0;
@@ -19,6 +20,7 @@ const SMALL_PART = 64;
 const CLOSE_TIMEOUT = 3000;
 
 const EMPTY = Buffer.alloc(0);
+const LITTLE_ENDIAN = endianness() === 'LE';
 
 const S_HEADER = 0;
 const S_LEN16 = 1;
@@ -43,14 +45,17 @@ export class WebSocketConnection {
 
   /** @type {Buffer[]} */
   #chunks = [];
+  /** Read position in the first chunk. */
+  #pos = 0;
+  /** Unread bytes in all chunks. */
   #buffered = 0;
 
   #state = S_HEADER;
   #fin = false;
   #opcode = 0;
   #payloadLen = 0;
-  /** @type {Buffer | null} */
-  #mask = null;
+  /** Masking key, its first byte in the lowest bits. */
+  #mask = 0;
 
   /** Opcode of the fragmented message being assembled, 0 when none. */
   #msgOpcode = 0;
@@ -218,6 +223,7 @@ export class WebSocketConnection {
   /** Fails the connection (RFC 6455 §7.1.7): close frame, then TCP close without waiting. */
   #fail(code, reason) {
     this.#chunks = [];
+    this.#pos = 0;
     this.#buffered = 0;
     this.#fragments = [];
     this.close(code, reason);
@@ -243,27 +249,43 @@ export class WebSocketConnection {
 
   /** Removes `n` buffered bytes and returns them as one buffer. */
   #take(n) {
-    this.#buffered -= n;
     const first = this.#chunks[0];
-    if (first.length === n) {
-      this.#chunks.shift();
-      return first;
-    }
-    if (first.length > n) {
-      this.#chunks[0] = first.subarray(n);
-      return first.subarray(0, n);
+    const start = this.#pos;
+    if (first.length - start >= n) {
+      this.#skip(n);
+      return first.subarray(start, start + n);
     }
     const out = Buffer.allocUnsafe(n);
-    let off = 0;
-    while (off < n) {
-      const c = this.#chunks[0];
-      const k = Math.min(c.length, n - off);
-      c.copy(out, off, 0, k);
-      if (k === c.length) this.#chunks.shift();
-      else this.#chunks[0] = c.subarray(k);
-      off += k;
+    const chunks = this.#chunks;
+    let off = first.copy(out, 0, start);
+    let i = 1;
+    while (n - off >= chunks[i]?.length) off += chunks[i++].copy(out, off);
+    // removed all at once: shift() for each is quadratic when a message comes in tiny pieces
+    chunks.splice(0, i);
+    this.#buffered -= off;
+    this.#pos = 0;
+    if (off < n) {
+      chunks[0].copy(out, off, 0, n - off);
+      this.#skip(n - off);
     }
     return out;
+  }
+
+  /** Advances the read position by `n` bytes, all within the first chunk. */
+  #skip(n) {
+    this.#buffered -= n;
+    this.#pos += n;
+    if (this.#pos === this.#chunks[0].length) {
+      this.#chunks.shift();
+      this.#pos = 0;
+    }
+  }
+
+  /** Removes one buffered byte: frame headers are read without creating a Buffer for each part. */
+  #byte() {
+    const b = this.#chunks[0][this.#pos];
+    this.#skip(1);
+    return b;
   }
 
   #parse() {
@@ -271,12 +293,13 @@ export class WebSocketConnection {
       switch (this.#state) {
         case S_HEADER: {
           if (this.#buffered < 2) return;
-          const b = this.#take(2);
-          if (b[0] & 0x70) return this.#fail(WsCode.PROTOCOL_ERROR, 'RSV bits set');
-          this.#fin = (b[0] & 0x80) !== 0;
-          this.#opcode = b[0] & 0x0f;
-          if ((b[1] & 0x80) === 0) return this.#fail(WsCode.PROTOCOL_ERROR, 'unmasked frame');
-          const len = b[1] & 0x7f;
+          const b0 = this.#byte();
+          const b1 = this.#byte();
+          if (b0 & 0x70) return this.#fail(WsCode.PROTOCOL_ERROR, 'RSV bits set');
+          this.#fin = (b0 & 0x80) !== 0;
+          this.#opcode = b0 & 0x0f;
+          if ((b1 & 0x80) === 0) return this.#fail(WsCode.PROTOCOL_ERROR, 'unmasked frame');
+          const len = b1 & 0x7f;
           if (!this.#checkOpcode(len)) return;
           if (len === 126) this.#state = S_LEN16;
           else if (len === 127) this.#state = S_LEN64;
@@ -289,7 +312,7 @@ export class WebSocketConnection {
         }
         case S_LEN16:
           if (this.#buffered < 2) return;
-          this.#payloadLen = this.#take(2).readUInt16BE(0);
+          this.#payloadLen = (this.#byte() << 8) | this.#byte();
           if (!this.#checkSize()) return;
           this.#state = S_MASK;
           break;
@@ -305,7 +328,7 @@ export class WebSocketConnection {
         }
         case S_MASK:
           if (this.#buffered < 4) return;
-          this.#mask = Buffer.from(this.#take(4));
+          this.#mask = this.#byte() | (this.#byte() << 8) | (this.#byte() << 16) | (this.#byte() << 24);
           this.#state = S_PAYLOAD;
           break;
         case S_PAYLOAD: {
@@ -415,17 +438,22 @@ function isValidCloseCode(code) {
   );
 }
 
-/** XORs `buf` in place with the 4-byte mask. */
+/**
+ * XORs `buf` in place with the masking key, a word at a time.
+ * @param {Buffer} buf
+ * @param {number} mask the key, its first byte in the lowest bits
+ */
 function unmask(buf, mask) {
   const len = buf.length;
-  if (len === 0) return;
   let i = 0;
-  // Word-at-a-time when the buffer is aligned for 32-bit access.
-  if (len >= 64 && (buf.byteOffset & 3) === 0) {
-    const words = new Uint32Array(buf.buffer, buf.byteOffset, len >>> 2);
-    const m = new Uint32Array(mask.buffer.slice(mask.byteOffset, mask.byteOffset + 4))[0];
-    for (let w = 0; w < words.length; w++) words[w] ^= m;
-    i = words.length << 2;
+  if (LITTLE_ENDIAN && len >= 32) {
+    // bytes before the first 32-bit boundary; the key is rotated to match what follows them
+    const lead = -buf.byteOffset & 3;
+    for (; i < lead; i++) buf[i] ^= mask >>> (i << 3);
+    const key = lead === 0 ? mask : (mask >>> (lead << 3)) | (mask << (32 - (lead << 3)));
+    const words = new Int32Array(buf.buffer, buf.byteOffset + lead, (len - lead) >>> 2);
+    for (let w = 0; w < words.length; w++) words[w] ^= key;
+    i += words.length << 2;
   }
-  for (; i < len; i++) buf[i] ^= mask[i & 3];
+  for (; i < len; i++) buf[i] ^= mask >>> ((i & 3) << 3);
 }

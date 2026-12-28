@@ -166,6 +166,10 @@ goes into the library.
 - [x] Server `maxBufferedMessages` default 1000 → 10000 and `maxBufferedBytes` 4 → 16 MiB: a
       synchronous burst of more than 1000 emits to a connected client (acks cannot arrive in the
       middle of it) used to end the session.
+- [x] Receiving: frame headers are read without a Buffer per part and payloads are unmasked a word at a
+      time at any alignment (it used to be byte by byte for 3 of 4 frames): about +35% messages/s
+      for 1 KB messages on a saturated server, no change for small ones (syscalls and JSON dominate).
+      Assembling a message from many tiny chunks is linear now (was quadratic).
 - [ ] Client-side throughput in Node is bound by the built-in WebSocket (undici); browsers are
       not affected. Revisit if Node clients (bots, services) need more.
 - [x] Client `socket.lostReason`: `WELCOME.reason` or the server's CLOSE reason, set with the

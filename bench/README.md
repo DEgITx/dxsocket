@@ -97,6 +97,10 @@ Reading the numbers:
 - **Client → server** is roughly at parity: throughput is bound by the sending client, and server
   CPU per message varies by ±1 µs between runs for both libraries (dxsocket was lower for small
   messages and higher for 1 KB ones in this run). dxsocket does a little more per message
-  (sequence check, acknowledgements) for its delivery guarantee. Not optimized yet.
+  (sequence check, acknowledgements) for its delivery guarantee. With one client the server is
+  mostly idle and its CPU per message is dominated by small socket reads. With 6 client processes
+  saturating the server (measured separately, after the frame parser was optimized; the table is
+  older) it receives about 530k msg/s of 1 KB against 360k for socket.io, and about 640k small
+  msg/s, the same as socket.io.
 - **Latency** is the same order for all; on localhost it is dominated by the event loop.
 - Run-to-run variation is about ±10%; compare ratios, not absolute values.

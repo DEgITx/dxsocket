@@ -24,6 +24,8 @@ First public release.
 
 - **Security:** WebSocket data that arrived in the same packet as the upgrade request was processed
   too early; an invalid message there crashed the server process.
+- **Security:** a WebSocket message sent in very many tiny TCP segments took quadratic time to
+  assemble: 128 KB sent byte by byte blocked the server for seconds.
 - HTTP transport: `auth` was only sent while creating a session, so when a resume failed (session
   expired, server restarted) the middlewares refused the new session and the client stopped
   reconnecting. It is now sent with every request (PROTOCOL.md §4.1).

@@ -2,6 +2,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
+import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { WebSocketConnection } from '../src/server/ws/connection.js';
 import { acceptUpgrade, checkUpgrade, rejectUpgrade } from '../src/server/ws/handshake.js';
@@ -203,5 +204,69 @@ describe('WebSocket server', () => {
     assert.equal(f.opcode, 0x8);
     assert.equal(f.payload.readUInt16BE(0), 1000);
     await c.ended;
+  });
+});
+
+describe('frame parser', () => {
+  /** A connection fed directly, so that chunk boundaries and memory alignment are exact. */
+  function parser() {
+    const socket = new EventEmitter();
+    for (const m of ['setNoDelay', 'setTimeout', 'cork', 'uncork', 'write', 'end', 'destroy']) socket[m] = () => {};
+    const got = [];
+    new WebSocketConnection(/** @type {any} */ (socket), Buffer.alloc(0), { maxPayload: 1 << 20 }, {
+      onMessage: (data) => got.push(Buffer.from(data)),
+      onClose: () => {},
+    });
+    return {
+      got,
+      /** Feeds a copy of `bytes` that starts `shift` bytes after a 32-bit boundary. */
+      feed(bytes, shift = 0) {
+        const mem = Buffer.from(new ArrayBuffer(bytes.length + shift));
+        bytes.copy(mem, shift);
+        socket.emit('data', mem.subarray(shift));
+      },
+    };
+  }
+
+  test('payloads of every length at every alignment', () => {
+    const lengths = [...Array(140).keys(), 1000, 1023, 1024, 65535, 65536, 65537];
+    for (let shift = 0; shift < 4; shift++) {
+      const p = parser();
+      const sent = lengths.map((n) => randomBytes(n));
+      for (const d of sent) p.feed(frame(0x2, d), shift); // one frame per chunk
+      p.feed(Buffer.concat(sent.map((d) => frame(0x2, d))), shift); // all frames in one chunk
+      assert.deepEqual(p.got, [...sent, ...sent]);
+    }
+  });
+
+  test('a message in very many tiny chunks does not block the event loop', () => {
+    const p = parser();
+    const data = randomBytes(100000);
+    const bytes = frame(0x2, data);
+    for (let i = 0; i < bytes.length - 1; i++) p.feed(bytes.subarray(i, i + 1));
+    const t0 = performance.now();
+    p.feed(bytes.subarray(-1)); // assembles the message; took seconds when quadratic
+    assert.ok(performance.now() - t0 < 500);
+    assert.deepEqual(p.got, [data]);
+  });
+
+  test('a stream cut into chunks of any size', () => {
+    const sent = [0, 1, 5, 31, 32, 33, 125, 126, 127, 300, 65536, 3].map((n) => randomBytes(n));
+    const stream = Buffer.concat(sent.flatMap((d) => [
+      frame(0x2, d.subarray(0, d.length >> 1), { fin: false }),
+      frame(0x9, 'ping'),
+      frame(0x0, d.subarray(d.length >> 1)),
+      frame(0x2, d),
+    ]));
+    const expected = sent.flatMap((d) => [d, d]);
+    for (const size of [1, 2, 3, 5, 13, 64, 1021, 65536, () => 1 + Math.floor(Math.random() * 200)]) {
+      const p = parser();
+      for (let off = 0; off < stream.length;) {
+        const n = typeof size === 'number' ? size : size();
+        p.feed(stream.subarray(off, off + n), off & 3);
+        off += n;
+      }
+      assert.deepEqual(p.got, expected);
+    }
   });
 });
