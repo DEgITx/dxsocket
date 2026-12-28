@@ -3,7 +3,7 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { decode } from '../shared/codec.js';
-import { CloseCode, LostReason, SUBPROTOCOL, T, WsCode } from '../shared/constants.js';
+import { CloseCode, LostReason, SUBPROTOCOL, T, WsCode, progressInterval } from '../shared/constants.js';
 import { Namespace } from './namespace.js';
 import { Session } from './session.js';
 import { Socket } from './socket.js';
@@ -356,9 +356,13 @@ export class Server {
 
     /** @type {WsTransport} */
     const t = { ws: /** @type {any} */ (null), req, phase: 'hello', session: null, timer: null };
-    t.ws = new WebSocketConnection(socket, head, { maxPayload: this.opts.maxPayload }, {
+    t.ws = new WebSocketConnection(socket, head, {
+      maxPayload: this.opts.maxPayload,
+      progressInterval: progressInterval(this.opts.pingInterval, this.opts.pingTimeout),
+    }, {
       onMessage: (data, binary) => this.#onWsMessage(t, data, binary),
       onClose: (code) => this.#onWsClose(t, code),
+      onProgress: () => t.session?.progress(t.ws),
     });
     this.#handshaking.add(t);
     t.timer = setTimeout(() => {
@@ -436,7 +440,7 @@ export class Server {
     const { session, resumed, reason, isNew } = r;
     this.#bind(t, session);
     session.socket.conn = this.#connInfo(t.req, 'websocket');
-    session.attach(t.ws, isNew ? 0 : h.ack, resumed, reason);
+    session.attach(t.ws, isNew ? 0 : h.ack, h.fragments, resumed, reason);
     if (isNew) session.nsp._onConnection(session.socket);
   }
 
@@ -485,7 +489,8 @@ export class Server {
     let done = () => {};
     if (clientIds) this.#creating.set(sid, new Promise((r) => (done = r)));
     try {
-      session = new Session(this, nsp, sid, token);
+      // the public id is never the client's choice: it is also a room name (PROTOCOL.md §5.3)
+      session = new Session(this, nsp, newId(16), sid, token);
       const socket = new Socket(nsp, session, this.#handshake(req, h.auth), this.#connInfo(req, 'websocket'));
       session.socket = socket;
       try {

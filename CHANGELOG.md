@@ -22,6 +22,15 @@ First public release.
 
 ### Fixed before release
 
+- **Security:** `socket.id` was the session id, which the client may choose, and every socket is in
+  the room named by its id: a client could join any room whose name looks like an id (UUIDs,
+  database ids). The server now always generates `socket.id` itself and sends it as `WELCOME.id`;
+  `sid` is only used to resume the session (PROTOCOL.md §4.2, §5.3).
+- A message that took longer than `pingInterval + pingTimeout` to transfer (or `probeTimeout` when a
+  page became visible) was cut off and resent from the start, possibly forever. Now any progress
+  counts as activity: the receiver of a large message sends `ACK` while it arrives, the server
+  splits messages over 16 KiB into fragments for clients that support it (`HELLO.fragments`), and
+  HTTP requests time out by lack of progress (PROTOCOL.md §3.2, §3.3, §7).
 - HTTP transport: a message close to `maxPayload` could not fit in a request next to `HELLO` and
   blocked the stream of a long-polling client. Request bodies may now exceed `maxPayload` by
   64 KiB (PROTOCOL.md §3.3 "Body size").

@@ -30,6 +30,8 @@ const S_PAYLOAD = 4;
  * @typedef {object} ConnectionHandlers
  * @property {(data: Buffer, isBinary: boolean) => void} onMessage
  * @property {(code: number, reason: string) => void} onClose called once
+ * @property {() => void} [onProgress] an incomplete message keeps arriving; called at most every
+ *   `progressInterval` ms, and only when data arrives
  */
 
 export class WebSocketConnection {
@@ -66,15 +68,22 @@ export class WebSocketConnection {
   /** The socket is corked until the end of the current tick (see #writeFrame). */
   #tickCorked = false;
 
+  /** When the last bytes were received, whether or not they completed a message. */
+  lastDataAt = Date.now();
+  #progressInterval;
+  /** Start of the current `onProgress` period, 0 while no message is incomplete. */
+  #progressAt = 0;
+
   /**
    * @param {import('node:net').Socket} socket
    * @param {Buffer} head bytes received after the upgrade request
-   * @param {{ maxPayload: number }} opts
+   * @param {{ maxPayload: number, progressInterval?: number }} opts
    * @param {ConnectionHandlers} handlers
    */
   constructor(socket, head, opts, handlers) {
     this.#socket = socket;
     this.#maxPayload = opts.maxPayload;
+    this.#progressInterval = opts.progressInterval ?? 1000;
     this.#h = handlers;
     socket.setNoDelay(true);
     socket.setTimeout(0);
@@ -216,9 +225,19 @@ export class WebSocketConnection {
 
   #onData(chunk) {
     if (this.#closed || this.#closeReceived) return;
+    const now = Date.now();
+    this.lastDataAt = now;
     this.#chunks.push(chunk);
     this.#buffered += chunk.length;
     this.#parse();
+    if (this.#state === S_HEADER && this.#buffered === 0 && this.#msgOpcode === 0) {
+      this.#progressAt = 0;
+    } else if (this.#progressAt === 0) {
+      this.#progressAt = now;
+    } else if (now - this.#progressAt >= this.#progressInterval && this.open) {
+      this.#progressAt = now;
+      this.#h.onProgress?.();
+    }
   }
 
   /** Removes `n` buffered bytes and returns them as one buffer. */

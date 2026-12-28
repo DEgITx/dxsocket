@@ -3,9 +3,11 @@
 
 import { Emitter } from '../shared/emitter.js';
 import {
-  byteLength, decode, decodeBatch, encodeBatch, encodeWithTail, prepareTail,
+  byteLength, decode, decodeBatch, encodeBatch, encodeWithTail, joinBytes, joinFragments, prepareTail,
 } from '../shared/codec.js';
-import { CloseCode, FailCode, RESERVED_EVENTS, SUBPROTOCOL, T, WsCode } from '../shared/constants.js';
+import {
+  CloseCode, FRAGMENT_LAST, FRAGMENT_MORE, FailCode, RESERVED_EVENTS, SUBPROTOCOL, T, WsCode, progressInterval,
+} from '../shared/constants.js';
 import { RemoteError, SessionLostError, TimeoutError } from '../shared/errors.js';
 
 const emitLocal = Emitter.prototype.emit;
@@ -81,6 +83,11 @@ const HTTP_RESEND_DELAY = 500;
  * server: its messages are not considered transmitted (PROTOCOL.md §8.3).
  */
 const HTTP_FAST_FAIL = 1000;
+/**
+ * Upload speed allowed for in the timeout of an HTTP request, bytes per ms: `fetch` does not
+ * report upload progress (PROTOCOL.md §3.3 "Timeouts").
+ */
+const HTTP_MIN_UPLOAD_RATE = 16;
 /** Statuses with which the server rejects a batch before processing it. */
 const REJECTED_STATUSES = new Set([400, 403, 405, 413, 503]);
 
@@ -90,6 +97,28 @@ function newId() {
   let s = '';
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
+ * Reads a response body, reporting every piece that arrives.
+ * @param {Response} res
+ * @param {() => void} onProgress
+ * @returns {Promise<Uint8Array>}
+ */
+async function readBytes(res, onProgress) {
+  onProgress();
+  const reader = res.body?.getReader?.();
+  if (!reader) return new Uint8Array(await res.arrayBuffer());
+  /** @type {Uint8Array[]} */
+  const parts = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return joinBytes(parts, size);
+    onProgress();
+    parts.push(value);
+    size += value.byteLength;
+  }
 }
 
 /**
@@ -142,13 +171,16 @@ function encodedEntry(e) {
  */
 
 /**
- * @typedef {{ sid: string, token: string, resumed: boolean, reason?: string, ack: number,
+ * @typedef {{ sid: string, token: string, id: string, resumed: boolean, reason?: string, ack: number,
  *   pingInterval: number, pingTimeout: number, sessionTimeout: number, maxPayload: number,
  *   more?: boolean }} Welcome
  */
 
 export class Socket extends Emitter {
-  /** Session id, set after the first WELCOME. @type {string | undefined} */
+  /**
+   * Public id of the session, the same as `socket.id` on the server; set after the first WELCOME.
+   * @type {string | undefined}
+   */
   id = undefined;
   /** Whether the client is connected (WebSocket open, or long polling works). */
   connected = false;
@@ -182,6 +214,8 @@ export class Socket extends Emitter {
   #sid = null;
   /** @type {string | null} */
   #token = null;
+  /** `WELCOME.id` of the current session. @type {string | undefined} */
+  #publicId = undefined;
   #create = true;
   /** A WELCOME was received for the current sid. */
   #established = false;
@@ -209,6 +243,11 @@ export class Socket extends Emitter {
 
   // WebSocket timers
   #lastRecvAt = 0;
+  /** Data of the fragments of an incomplete message. @type {Uint8Array[]} */
+  #fragments = [];
+  #fragmentsSize = 0;
+  /** When we last showed the server that a large message is arriving. */
+  #progressAt = 0;
   /** @type {ReturnType<typeof setTimeout> | null} */
   #ackTimer = null;
   /** @type {ReturnType<typeof setInterval> | null} */
@@ -393,6 +432,7 @@ export class Socket extends Emitter {
       }
       if (this.#ws !== ws || ws.readyState !== 1) return;
       const hello = this.#hello();
+      hello.fragments = true;
       if (auth !== undefined) hello.auth = auth;
       ws.send(JSON.stringify([T.HELLO, hello]));
     };
@@ -422,6 +462,8 @@ export class Socket extends Emitter {
     if (!ws) return;
     this.#ws = null;
     this.#welcomed = false;
+    this.#fragments = [];
+    this.#fragmentsSize = 0;
     ws.onmessage = ws.onclose = ws.onopen = null;
     try {
       ws.close(code);
@@ -503,14 +545,20 @@ export class Socket extends Emitter {
 
   /** @param {string | ArrayBuffer} data */
   #onData(data) {
+    this.#lastRecvAt = Date.now();
     let msg;
     try {
-      msg = decode(typeof data === 'string' ? data : new Uint8Array(data));
+      /** @type {string | Uint8Array | null} */
+      let encoded = typeof data === 'string' ? data : new Uint8Array(data);
+      if (encoded[0] === FRAGMENT_MORE || encoded[0] === FRAGMENT_LAST) {
+        encoded = this.#onFragment(/** @type {Uint8Array} */ (encoded));
+        if (!encoded) return;
+      }
+      msg = decode(encoded);
     } catch {
       this.#transportLost('parse error', false);
       return;
     }
-    this.#lastRecvAt = Date.now();
     if (!this.#welcomed) {
       if (msg[0] === T.WELCOME) this.#onWsWelcome(/** @type {Welcome} */ (msg[1]));
       else if (msg[0] === T.ERROR) this.#onError(/** @type {any} */ (msg[1]));
@@ -518,6 +566,31 @@ export class Socket extends Emitter {
       return;
     }
     this.#onSessionMessage(msg, false);
+  }
+
+  /**
+   * A fragment of a large message (PROTOCOL.md §3.2).
+   * @param {Uint8Array} f
+   * @returns {string | Uint8Array | null} the encoded message once it is complete
+   */
+  #onFragment(f) {
+    if (this.#fragments.length === 0) this.#progressAt = this.#lastRecvAt;
+    this.#fragments.push(f.subarray(1));
+    this.#fragmentsSize += f.byteLength - 1;
+    if (this.#fragmentsSize > this.#maxPayload) throw new RangeError('message exceeds maxPayload');
+    if (f[0] === FRAGMENT_LAST) {
+      const encoded = joinFragments(this.#fragments, this.#fragmentsSize);
+      this.#fragments = [];
+      this.#fragmentsSize = 0;
+      return encoded;
+    }
+    if (this.#lastRecvAt - this.#progressAt >= progressInterval(this.#pingInterval, this.#pingTimeout)) {
+      // the server's PING is stuck behind this message: show that we are alive (§7)
+      this.#progressAt = this.#lastRecvAt;
+      this.#unacked = 0;
+      this.#rawSend([T.ACK, this.#inSeq]);
+    }
+    return null;
   }
 
   /** @param {Welcome} w */
@@ -558,7 +631,7 @@ export class Socket extends Emitter {
     const was = this.connected;
     this.#via = via;
     this.connected = true;
-    this.id = /** @type {string} */ (this.#sid);
+    this.id = this.#publicId;
     if (was) return;
     this.recovered = restored && this.#connectedOnce;
     this.lostReason = this.recovered ? undefined : this.#lostPending;
@@ -576,7 +649,8 @@ export class Socket extends Emitter {
    * @returns {{ restored: boolean } | null} null when WELCOME is invalid
    */
   #applyWelcome(w) {
-    if (typeof w?.sid !== 'string' || typeof w.token !== 'string' || !Number.isInteger(w.ack)) {
+    if (typeof w?.sid !== 'string' || typeof w.token !== 'string' ||
+        typeof w.id !== 'string' || !Number.isInteger(w.ack)) {
       return null;
     }
     const restored = this.#established && w.sid === this.#sid;
@@ -587,6 +661,7 @@ export class Socket extends Emitter {
     if (w.ack > this.#outSeq) return null;
     this.#sid = w.sid;
     this.#token = w.token;
+    this.#publicId = w.id;
     this.#create = false;
     this.#established = true;
     if (w.pingInterval > 0) this.#pingInterval = w.pingInterval;
@@ -865,7 +940,14 @@ export class Socket extends Emitter {
     this.#httpInFlight++;
     const ctrl = new AbortController();
     this.#httpControllers.add(ctrl);
-    const timer = setTimeout(() => ctrl.abort(), wait + this.#opts.timeout);
+    // Limits the time without progress, not the whole transfer (PROTOCOL.md §3.3 "Timeouts").
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    const abortAfter = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => ctrl.abort(), ms);
+    };
+    abortAfter(wait + this.#opts.timeout);
     let ok = false;
     try {
       const hello = this.#hello();
@@ -875,6 +957,7 @@ export class Socket extends Emitter {
         if (auth !== undefined) hello.auth = auth;
       }
       const { body, binary } = encodeBatch([JSON.stringify([T.HELLO, hello]), ...entries.map(encodedEntry)]);
+      abortAfter(wait + this.#opts.timeout + byteLength(body) / HTTP_MIN_UPLOAD_RATE);
       const res = await globalThis.fetch(this.#httpUrl, {
         method: 'POST',
         headers: { 'Content-Type': binary ? 'application/octet-stream' : 'text/plain;charset=UTF-8' },
@@ -888,7 +971,8 @@ export class Socket extends Emitter {
         throw new Error(`HTTP ${res.status}`);
       }
       const isBinary = (res.headers.get('content-type') ?? '').startsWith('application/octet-stream');
-      const data = isBinary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
+      const bytes = await readBytes(res, () => abortAfter(this.#opts.timeout));
+      const data = isBinary ? bytes : new TextDecoder().decode(bytes);
       if (epoch !== this.#epoch) return;
       ok = this.#onHttpResponse(decodeBatch(data), entries);
     } catch (err) {

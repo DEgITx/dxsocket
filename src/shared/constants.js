@@ -64,6 +64,21 @@ export const LostReason = Object.freeze({
 /** Format byte of the binary message form (PROTOCOL.md §3.1). */
 export const BINARY_FORMAT_JSON = 0x01;
 
+/** Format bytes of fragments of a large message, server → client (PROTOCOL.md §3.2). */
+export const FRAGMENT_MORE = 0x02;
+export const FRAGMENT_LAST = 0x03;
+
+/** Data bytes per fragment; larger messages are split when the client supports it. */
+export const FRAGMENT_SIZE = 16 * 1024;
+
+/**
+ * How often the receiver of a large message shows that it is still arriving, ms (PROTOCOL.md §7).
+ * @param {number} pingInterval
+ * @param {number} pingTimeout
+ */
+export const progressInterval = (pingInterval, pingTimeout) =>
+  Math.min(1000, (pingInterval + pingTimeout) / 4);
+
 /** Placeholder key for binary attachments. */
 export const BIN_KEY = '$bin';
 

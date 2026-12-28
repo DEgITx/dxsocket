@@ -1,5 +1,5 @@
 // TCP proxy for failure injection: kill connections, or black-hole them (keep TCP open but
-// stop forwarding — what a sleeping phone or a dead NAT mapping looks like).
+// stop forwarding — what a sleeping phone or a dead NAT mapping looks like), or slow them down.
 
 import { createServer, connect } from 'node:net';
 
@@ -11,6 +11,8 @@ export async function startProxy(targetPort) {
   const pairs = new Set();
   let blackhole = false;
   let refuse = false;
+  let rate = 0;
+  const bytes = { up: 0, down: 0 };
 
   const server = createServer((client) => {
     if (refuse) {
@@ -32,8 +34,21 @@ export async function startProxy(targetPort) {
       client.destroy();
       upstream.destroy();
     };
-    client.on('data', (d) => { if (!blackhole && !pair.dead) upstream.write(d); });
-    upstream.on('data', (d) => { if (!blackhole && !pair.dead) client.write(d); });
+    const forward = (from, to, dir) => from.on('data', (d) => {
+      if (blackhole || pair.dead) return;
+      bytes[dir] += d.length;
+      if (!rate) {
+        to.write(d);
+        return;
+      }
+      from.pause(); // backpressure: the sender sees a slow network, not a fast proxy
+      setTimeout(() => {
+        if (!pair.dead && !to.destroyed) to.write(d);
+        from.resume();
+      }, (d.length / rate) * 1000);
+    });
+    forward(client, upstream, 'up');
+    forward(upstream, client, 'down');
     client.on('close', dropFrom(client));
     upstream.on('close', dropFrom(upstream));
     client.on('error', dropFrom(client));
@@ -47,6 +62,15 @@ export async function startProxy(targetPort) {
     /** Number of live proxied connections. */
     get connections() {
       return pairs.size;
+    },
+    /** Bytes forwarded from (`up`) and to (`down`) clients. */
+    bytes,
+    /**
+     * Limits the speed of every connection in each direction, 0: no limit.
+     * @param {number} bytesPerSecond
+     */
+    throttle(bytesPerSecond) {
+      rate = bytesPerSecond;
     },
     /**
      * Destroys proxied connections (both sides see a reset).

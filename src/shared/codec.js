@@ -216,6 +216,37 @@ export function decode(data, wrapBinary = (b) => b) {
   return msg;
 }
 
+/**
+ * Reassembles the message carried by fragments (PROTOCOL.md §3.2).
+ * @param {Uint8Array[]} parts data of the fragments, without their format bytes
+ * @param {number} size total size
+ * @returns {string | Uint8Array} the encoded message, for `decode`
+ * @throws {ProtocolError}
+ */
+export function joinFragments(parts, size) {
+  const bytes = joinBytes(parts, size);
+  if (bytes[0] === BINARY_FORMAT_JSON) return bytes;
+  try {
+    return decoder.decode(bytes);
+  } catch {
+    throw new ProtocolError('invalid UTF-8');
+  }
+}
+
+/**
+ * @param {Uint8Array[]} parts
+ * @param {number} size total size
+ */
+export function joinBytes(parts, size) {
+  const out = new Uint8Array(size);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
 function parseJson(text) {
   try {
     return JSON.parse(text);

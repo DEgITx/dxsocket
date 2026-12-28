@@ -26,7 +26,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be read as in RF
 
 | Term | Meaning |
 |---|---|
-| **Session** | The logical connection between a client and a server. Identified by `sid`, protected by a secret `token`. Holds the sequence counters, the outbound buffers and the application state (rooms, data). Outlives transports. |
+| **Session** | The logical connection between a client and a server. Identified on the wire by `sid`, protected by a secret `token`; the application knows it by its public `id` (§4.2). Holds the sequence counters, the outbound buffers and the application state (rooms, data). Outlives transports. |
 | **Transport** | A way to carry messages: a **WebSocket** connection (§3.2, required) or **HTTP** requests (§3.3, optional for clients). At most one WebSocket is attached to a session at a time; HTTP requests can be used at any moment in addition to it. |
 | **Reliable message** | `EVENT`, `REQUEST`, `REPLY` or `FAIL`. Has a sequence number, is buffered by the sender until acknowledged and retransmitted when needed. |
 | **Volatile message** | `VOLATILE`. No sequence number, never buffered or retransmitted; may be lost. |
@@ -54,7 +54,8 @@ A message is a JSON **array** whose first element is the integer message type (�
 
 ```
 offset   size   field
-0        1      format       = 0x01 (JSON + attachments). Other values reserved.
+0        1      format       = 0x01 (JSON + attachments). 0x02 and 0x03 are fragments
+                             (§3.2). Other values reserved.
 1        4      jsonLength   uint32
 5        N      json         UTF-8 JSON array, same as the text form, with placeholders
 5+N      4      len0         uint32, length of attachment 0
@@ -82,11 +83,34 @@ offset   size   field
 - The query string is free for application use; servers expose it to the application.
   Authentication data SHOULD be sent in `HELLO.auth`, not in the URL.
 - Every protocol message is exactly **one WebSocket data message**: text form → text message,
-  binary form → binary message. WebSocket fragmentation is allowed and irrelevant.
+  binary form → binary message. The only exception are fragments, see below. WebSocket
+  fragmentation is allowed and irrelevant.
 - `permessage-deflate` MAY be negotiated as usual; it is invisible to this protocol.
 - The first message on the transport is `HELLO`; the client MUST NOT send anything else before
   it receives `WELCOME` or `ERROR`. The server MUST close the transport if `HELLO` does not
   arrive within its `connectTimeout` (implementation default 10 000 ms).
+
+**Fragments (server → client).** Most WebSocket APIs report a message only once it is complete, so
+a client could not tell a slow download of a large message from a dead connection (§7). A client
+that sets `HELLO.fragments` therefore lets the server split large messages. Each fragment is one
+WebSocket **binary** message:
+
+```
+offset   size   field
+0        1      format       = 0x02: more fragments follow; 0x03: the last fragment
+1        rest   data         the next piece of the encoded message
+```
+
+- The concatenated `data` of the fragments is exactly one encoded message (§3.1). Its first byte
+  tells the form: `0x01` is the binary form, anything else is the text form (UTF-8 JSON). A
+  fragment boundary may fall anywhere, also inside a UTF-8 character.
+- The server MUST NOT send fragments unless `HELLO.fragments` was `true` on this WebSocket. It
+  SHOULD then split every message larger than 16 KiB into fragments of 16 KiB of data.
+- Fragments of different messages are never interleaved. `ACK`, `PING`, `PONG` and `CLOSE` MAY be
+  sent between the fragments of a message.
+- An incomplete message dies with its WebSocket: it is retransmitted as a whole after the resume.
+- A message larger than `maxPayload` after reassembly is a protocol error.
+- Clients never send fragments: the server sees the bytes of an incomplete message arriving.
 
 ### 3.3 HTTP transport
 
@@ -158,6 +182,12 @@ with `seq > WELCOME.ack` is considered not delivered and becomes eligible for re
 On an HTTP failure (network error, non-`200`) all its reliable messages become eligible. The
 client MUST NOT send the same message in two HTTP requests that are in flight at the same time.
 
+**Timeouts.** A client MUST NOT abort a request only because it takes long while data is still
+moving, or a large message would be resent forever on a slow connection. It limits the time without
+progress instead: while the response body is arriving, the time since its last piece; before that,
+`wait` plus a fixed timeout plus, unless the upload progress is known, an allowance for the size of
+the request body (recommended: 1 s per 16 KiB).
+
 **Session activity.** Every HTTP request keeps the session alive (§5.1). An HTTP request
 never detaches a WebSocket.
 
@@ -197,6 +227,7 @@ Starts every WebSocket transport and every HTTP request.
 | `create` | `true`: the client generated `sid`/`token` itself (§5.3) and asks the server to create the session if it does not exist yet. |
 | `ack` | Last seq the client accepted from the server in this session (`0` if none). |
 | `wait` | HTTP only, see §3.3. |
+| `fragments` | WebSocket only. `true`: the client understands fragments (§3.2). Optional. |
 
 Without `sid` the server creates a session with server-generated `sid`/`token` (simplest mode
 for WebSocket-only clients).
@@ -204,15 +235,16 @@ for WebSocket-only clients).
 ### 4.2 WELCOME (1), server → client
 
 ```json
-[1, {"sid": "Yp3...", "token": "k9Q...", "resumed": true, "ack": 17,
+[1, {"sid": "Yp3...", "token": "k9Q...", "id": "b7Xw...", "resumed": true, "ack": 17,
      "pingInterval": 25000, "pingTimeout": 20000, "sessionTimeout": 120000,
      "maxPayload": 1048576}]
 ```
 
 | Field | Meaning |
 |---|---|
-| `sid` | Session id. Public; the application sees it as `socket.id`. |
+| `sid` | Session id, used only to resume the session. |
 | `token` | Secret token. Constant for the life of the session. |
+| `id` | Public id of the session: what applications see as `socket.id` on both sides and use to address the client. **Always generated by the server** (at least 128 random bits), never taken from or derived from `sid`; constant for the life of the session. |
 | `resumed` | `true`: the session already existed and was attached. `false`: the session was just created. |
 | `reason` | Present only when the client asked to resume (`sid` without `create`) and the server created a new session instead: `"unknown"`, `"expired"`, `"overflow"`, `"mismatch"` (namespace/token/ack), `"rejected"` (by the application). |
 | `ack` | Last seq the server accepted from the client in this session (`0` for a new session). |
@@ -277,7 +309,8 @@ it when no WebSocket is attached or it is congested. Volatile messages cannot ha
 
 ### 4.7 ACK (6)
 
-`[6, ack]` — cumulative acknowledgement, see §6.3.
+`[6, ack]` — cumulative acknowledgement, see §6.3. Also sent, possibly with an unchanged `ack`, to
+show that a large message is still arriving (§7).
 
 ### 4.8 PING (7) / PONG (8)
 
@@ -374,6 +407,10 @@ arrives first creates it. After the first `WELCOME` the client stops sending `cr
 
 - `sid` and `token`: each at least 128 bits from a cryptographically secure RNG, encoded as
   base64url without padding, 22–64 characters. The server MUST reject other formats (`ERROR`).
+- A client-generated `sid` is untrusted input. The server MUST use it only to look up the session,
+  and MUST NOT expose it to the application as the identity of the client or as a room name: a
+  client could choose the name of an existing room or the former id of somebody else. That is what
+  the server-generated `WELCOME.id` is for.
 - On a `mismatch` the client adopts the server-generated `sid`/`token` from `WELCOME`.
 
 ## 6. Reliable delivery
@@ -444,10 +481,17 @@ messages across transports.
 - Each side considers the WebSocket dead when **nothing at all** has been received on it for
   `pingInterval + pingTimeout` ms. The server then closes it with code `4000`; the client closes
   it and starts reconnecting.
+- **Large messages.** On a slow connection a single message can take longer than that, and everything
+  behind it, `PONG` included, waits. Being slow is not being dead, so:
+  - the server MUST count every received byte, not only complete messages;
+  - the client counts every fragment (§3.2), and received bytes if its WebSocket API shows them;
+  - while an incomplete message keeps arriving, its receiver MUST send an `ACK` at least every
+    `min(1000, (pingInterval + pingTimeout) / 4)` ms, even if the ack value has not changed. It is
+    sent when data arrives, never by a timer alone: silence means that nothing arrives.
 - **Liveness probe (client).** When the client has reason to believe the WebSocket may be dead —
   the page becomes visible, `online` event, network change, app returns to the foreground,
   `pageshow` from bfcache, the computer wakes from sleep — it sends `PING`; if nothing is
-  received within `probeTimeout` (recommended 3 000 ms) it treats the WebSocket as dead and
+  received within `probeTimeout` (recommended 3 000 ms, not less than 2 000 ms because of the `ACK` interval above) it treats the WebSocket as dead and
   reconnects **immediately**, without backoff. Meanwhile new messages MAY go over HTTP (§8.4).
 - WebSocket-level ping/pong frames MAY be used additionally by the server; peers answer them as
   required by RFC 6455. The protocol does not rely on them.
@@ -515,7 +559,7 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
 
 - `token` MUST contain at least 128 bits from a cryptographically secure RNG and MUST be compared in
   constant time. Use `wss://`/`https://` in production: the token is a bearer secret.
-- `sid` is not secret.
+- `sid` is not secret, but it may be chosen by the client: see §5.3 for what it must not be used for.
 - Servers SHOULD check the `Origin` header for browser clients (configurable) on both transports.
 - Servers MAY re-run authentication on every attach using the fresh `HELLO.auth`
   (`reason: "rejected"` when it fails).
@@ -526,7 +570,7 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
 
 ```
 C→S  [0,{"sid":"s1","token":"t1","create":true,"ack":0,"auth":{"user":"bob"}}]
-S→C  [1,{"sid":"s1","token":"t1","resumed":false,"ack":0,"pingInterval":25000,
+S→C  [1,{"sid":"s1","token":"t1","id":"p1","resumed":false,"ack":0,"pingInterval":25000,
          "pingTimeout":20000,"sessionTimeout":120000,"maxPayload":1048576}]
 C→S  [3,1,"room:join","lobby"]                 client request, seq 1
 S→C  [4,1,1,{"ok":true}]                       reply to request 1, server seq 1
@@ -537,7 +581,7 @@ C→S  [6,1]                                     client acks server seq ≤ 1
 S→C  [2,3,"chat","are you there?"]            (lost)
          ... phone wakes up, page visible → probe fails → reconnect ...
 C→S  [0,{"sid":"s1","token":"t1","ack":2,"auth":{"user":"bob"}}]
-S→C  [1,{"sid":"s1","token":"t1","resumed":true,"ack":1, ...}]
+S→C  [1,{"sid":"s1","token":"t1","id":"p1","resumed":true,"ack":1, ...}]
 S→C  [2,3,"chat","are you there?"]            retransmitted (seq 2 was acked by HELLO.ack)
 C→S  [6,3]                                     client acks server seq ≤ 3
 ```
@@ -552,7 +596,7 @@ POST /dxsocket?v=1
                                    ← in parallel the WebSocket opens and sends
                                      [0,{"sid":"s1","token":"t1","create":true,"ack":0}]
 200
-  [[1,{"sid":"s1","token":"t1","resumed":false,"ack":2, ...}],
+  [[1,{"sid":"s1","token":"t1","id":"p1","resumed":false,"ack":2, ...}],
    [2,1,"talkvio",{}],
    [4,2,1,{"success":true}],
    [4,3,2,{"success":true,"posts":[...]}]]
@@ -574,7 +618,9 @@ POST /dxsocket?v=1
 - **Minimal client.** A WebSocket-only client (no HTTP transport, server-generated sid) needs:
   HELLO/WELCOME, the reliable send buffer with retransmission after WELCOME, the receive counter
   with duplicate dropping, ACK, PING/PONG, CLOSE, `FAIL NO_HANDLER` for requests it does not
-  handle, and reconnection with backoff.
+  handle, and reconnection with backoff. Fragments are optional, but without them a message that
+  takes longer than `pingInterval + pingTimeout` to download can never be received, unless the
+  WebSocket library reports partial messages (then the `ACK` rule of §7 is enough).
 - **Conformance.** Test vectors (encoded messages, binary layouts, resume scenarios) will live in
   `test/vectors/` and are shared by all implementations.
 

@@ -3,7 +3,7 @@
 // (PROTOCOL.md §12).
 
 import { prepareTail, prefixOf } from '../shared/codec.js';
-import { BINARY_FORMAT_JSON } from '../shared/constants.js';
+import { BINARY_FORMAT_JSON, FRAGMENT_LAST, FRAGMENT_MORE } from '../shared/constants.js';
 
 /**
  * @typedef {object} Prepared shared, immutable part of a message
@@ -73,6 +73,39 @@ export function pack(type, seq, p) {
     parts: [head, p.tail, ...p.atts],
     size: head.length + p.tail.length + p.attSize,
   };
+}
+
+const MORE = Buffer.of(FRAGMENT_MORE);
+const LAST = Buffer.of(FRAGMENT_LAST);
+
+/**
+ * Splits a large message into fragments (PROTOCOL.md §3.2), by reference: nothing is copied.
+ * @param {Packet} pkt
+ * @param {number} dataSize data bytes per fragment
+ * @returns {Packet[]}
+ */
+export function fragment(pkt, dataSize) {
+  /** @type {Packet[]} */
+  const out = [];
+  let parts = [MORE];
+  let room = dataSize;
+  for (const p of pkt.parts) {
+    let off = 0;
+    while (off < p.length) {
+      if (room === 0) {
+        out.push({ binary: true, parts, size: 1 + dataSize });
+        parts = [MORE];
+        room = dataSize;
+      }
+      const n = Math.min(room, p.length - off);
+      parts.push(p.subarray(off, off + n));
+      off += n;
+      room -= n;
+    }
+  }
+  parts[0] = LAST;
+  out.push({ binary: true, parts, size: 1 + dataSize - room });
+  return out;
 }
 
 /**

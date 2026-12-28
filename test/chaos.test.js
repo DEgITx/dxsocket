@@ -8,6 +8,8 @@ import { startProxy } from './helpers/proxy.js';
 
 const N_EVENTS = 1500;
 const N_REQUESTS = 300;
+/** Every 25th event is large: sent in fragments to the client, often cut in the middle. */
+const pad = (n) => (n % 25 === 0 ? 'ж'.repeat(40000) : '');
 
 /** A WebSocket that fails to open half of the time (flaky proxy / network). */
 class FlakyWebSocket extends WebSocket {
@@ -44,7 +46,7 @@ async function runChaos({ flakyWs }) {
   env.io.on('connection', (socket) => {
     connections++;
     serverSocket = socket;
-    socket.on('c', (n) => serverGot.push(n));
+    socket.on('c', (n, p) => serverGot.push(p === pad(n) ? n : `bad payload of ${n}`));
   });
 
   const s = io(`http://127.0.0.1:${proxy.port}`, {
@@ -56,7 +58,7 @@ async function runChaos({ flakyWs }) {
     ...(flakyWs ? { WebSocket: FlakyWebSocket } : {}),
   });
   const clientGot = [];
-  s.on('srv', (n) => clientGot.push(n));
+  s.on('srv', (n, p) => clientGot.push(p === pad(n) ? n : `bad payload of ${n}`));
   let reconnects = 0;
   let notRecovered = 0;
   s.on('connect', () => {
@@ -84,7 +86,7 @@ async function runChaos({ flakyWs }) {
     const replies = [];
     const clientSend = (async () => {
       for (let i = 0; i < N_EVENTS; i++) {
-        s.emit('c', i);
+        s.emit('c', i, pad(i));
         if (i % 5 === 0 && replies.length < N_REQUESTS) {
           const n = replies.length;
           replies.push(s.request('double', n).then((v) => [n, v]));
@@ -94,7 +96,7 @@ async function runChaos({ flakyWs }) {
     })();
     const serverSend = (async () => {
       for (let i = 0; i < N_EVENTS; i++) {
-        serverSocket.emit('srv', i);
+        serverSocket.emit('srv', i, pad(i));
         if (i % 10 === 0) await sleep(15);
       }
     })();

@@ -104,6 +104,29 @@ for (const name of BROWSERS) {
       await context.close();
     });
 
+    test('large messages arrive in fragments', async () => {
+      const { context, page, socket } = await open();
+      await page.waitForFunction(() => window.socket.transport === 'websocket');
+      const ws = socket._session.ws;
+      const realSend = ws.send;
+      let fragments = 0;
+      ws.send = function (binary, parts, size) {
+        if (parts[0][0] === 0x02 || parts[0][0] === 0x03) fragments++;
+        return realSend.call(this, binary, parts, size);
+      };
+      const ok = await page.evaluate(async () => {
+        const bytes = new Uint8Array(300000).map((_, i) => i * 7);
+        const text = 'aж😀'.repeat(20000);
+        const r = await window.socket.request('echo', { bytes, text });
+        const t = await window.socket.request('echo', text);
+        return r.text === text && t === text && r.bytes.length === bytes.length &&
+          r.bytes.every((b, i) => b === bytes[i]);
+      });
+      assert.equal(ok, true);
+      assert.ok(fragments > 20, `fragments were used (${fragments})`);
+      await context.close();
+    });
+
     test('transport killed mid-stream: exactly once, in order, both ways', async () => {
       const { context, page, socket } = await open();
       await page.waitForFunction(() => window.socket.connected);

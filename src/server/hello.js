@@ -12,6 +12,7 @@ import { ProtocolError } from '../shared/errors.js';
  * @property {boolean} create
  * @property {number} ack
  * @property {number} wait HTTP only: ms the response may be held
+ * @property {boolean} fragments WebSocket only: the client understands fragments
  */
 
 /**
@@ -32,6 +33,9 @@ export function parseHello(h) {
     token = h.token;
   }
   const wait = typeof h.wait === 'number' && Number.isFinite(h.wait) && h.wait > 0 ? h.wait : 0;
-  return { ns, auth: h.auth, sid, token, create: h.create === true && sid !== null, ack, wait };
+  return {
+    ns, auth: h.auth, sid, token, create: h.create === true && sid !== null, ack, wait,
+    fragments: h.fragments === true,
+  };
 }
 

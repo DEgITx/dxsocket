@@ -49,7 +49,9 @@ describe('handshake', () => {
     assert.equal(w.pingInterval, 25000);
     assert.equal(w.maxPayload, 1024 * 1024);
     const socket = await conn;
-    assert.equal(socket.id, w.sid);
+    assert.match(w.id, /^[A-Za-z0-9_-]{22,}$/);
+    assert.equal(socket.id, w.id);
+    assert.notEqual(w.id, w.sid);
     assert.deepEqual(socket.handshake.auth, { user: 'bob' });
     assert.equal(socket.handshake.address, '127.0.0.1');
     assert.equal(socket.connected, true);
@@ -65,6 +67,27 @@ describe('handshake', () => {
     assert.equal(welcome[1].sid, sid);
     assert.equal(welcome[1].token, token);
     assert.equal(welcome[1].resumed, false);
+  });
+
+  test('a client-chosen sid gives no access to a room or an id of that name', async () => {
+    await setup();
+    const room = '507f1f77bcf86cd799439011'; // e.g. a database id: also a valid sid
+    const conn = nextConnection();
+    const token = newId();
+    const { c, welcome } = await client({ sid: room, token, create: true });
+    const socket = await conn;
+    assert.equal(welcome[1].sid, room);
+    assert.notEqual(socket.id, room);
+    assert.deepEqual([...socket.rooms], [socket.id]);
+    assert.equal(env.io.sockets.sockets.has(room), false);
+    env.io.to(room).emit('private');
+    await c.nothing(50);
+    // the public id works as an address and survives a resume
+    const again = await client({ sid: room, token, ack: 0 });
+    assert.equal(again.welcome[1].resumed, true);
+    assert.equal(again.welcome[1].id, welcome[1].id);
+    env.io.to(socket.id).emit('direct');
+    assert.deepEqual(await again.c.next(), [T.EVENT, 1, 'direct']);
   });
 
   test('concurrent creates with the same client id make one session', async () => {
@@ -193,7 +216,7 @@ describe('events and requests', () => {
     c.send([T.REQUEST, 4, 'missing']);
     const answers = [await c.next(), await c.next(), await c.next(), await c.next()];
     answers.sort((a, b) => a[2] - b[2]);
-    assert.deepEqual(answers[0].slice(2), [1, { page: 2, id: welcome[1].sid }]);
+    assert.deepEqual(answers[0].slice(2), [1, { page: 2, id: welcome[1].id }]);
     assert.deepEqual(answers[1].slice(0, 1).concat(answers[1].slice(2)),
       [T.FAIL, 2, { code: 'APP', message: 'Post not found', data: { postid: 42 } }]);
     assert.deepEqual(answers[2].slice(0, 1).concat(answers[2].slice(2)),
@@ -392,7 +415,7 @@ describe('sessions', () => {
     assert.equal(unknown.welcome[1].reason, 'unknown');
 
     const first = await client();
-    const { sid, token } = first.welcome[1];
+    const { sid, token, id } = first.welcome[1];
     const bad = await client({ sid, token: newId(), ack: 0 });
     assert.equal(bad.welcome[1].resumed, false);
     assert.equal(bad.welcome[1].reason, 'mismatch');
@@ -401,7 +424,7 @@ describe('sessions', () => {
     const tooFar = await client({ sid, token, ack: 5 });
     assert.equal(tooFar.welcome[1].reason, 'mismatch');
 
-    const socket = (await env.io.fetchSockets()).find((s) => s.id === sid);
+    const socket = (await env.io.fetchSockets()).find((s) => s.id === id);
     const disconnected = new Promise((r) => socket.on('disconnect', r));
     // the replaced transport of `first` is gone; close the one that resumed it, if any
     for (const c of clients) if (c !== unknown.c && c !== bad.c && c !== tooFar.c) c.ws.close();

@@ -141,7 +141,9 @@ const traffic = (async () => {
     env.io.to(`r${room}`).emit('r', sentR[room]++);
     for (let k = 0; k < 3; k++) {
       const st = srv[Math.floor(Math.random() * N)];
-      st.socket?.emit('p', st.sentP++, 'x'.repeat(Math.floor(Math.random() * 200)));
+      // some are large enough to be sent in fragments
+      const size = Math.random() * (Math.random() < 0.05 ? 100000 : 200);
+      st.socket?.emit('p', st.sentP++, 'x'.repeat(Math.floor(size)));
     }
     if (Math.random() < 0.3) {
       const st = srv[Math.floor(Math.random() * N)];

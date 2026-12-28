@@ -64,7 +64,10 @@ export interface ClientOptions {
  * across reconnects within the session, and buffered while disconnected.
  */
 export class Socket extends Emitter {
-  /** Session id, set after the first WELCOME; changes only when a session is lost. */
+  /**
+   * Public id of the session, the same as `socket.id` on the server; set after the first WELCOME,
+   * changes only when a session is lost.
+   */
   id: string | undefined;
   /** Whether the client is connected (WebSocket open, or long polling works). */
   connected: boolean;

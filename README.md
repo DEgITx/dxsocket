@@ -199,7 +199,8 @@ never buffered (use them for cursor positions, typing indicators).
 `ArrayBuffer`, typed arrays and `Buffer` can appear anywhere in the arguments; they travel as raw
 bytes, not base64. The server receives `Buffer`, the client `Uint8Array`. The maximum message
 size is `maxPayload` (1 MiB by default); for larger files send chunks (they are reliable and
-survive reconnects) or use a plain HTTP upload.
+survive reconnects) or use a plain HTTP upload. A large message on a slow connection may take longer
+than the heartbeat timeout: a transfer that makes progress is never treated as a dead connection.
 
 ### Namespaces and middlewares
 
