@@ -112,6 +112,32 @@ describe('client basics', () => {
     await assert.rejects(socket.request('unknown'), (e) => e.code === 'NO_HANDLER');
   });
 
+  test('onAny observes but does not answer requests (NO_HANDLER both ways)', async () => {
+    await setup();
+    const serverSeen = [];
+    env.io.on('connection', (socket) => {
+      socket.onAny((ev, ...args) => serverSeen.push([ev, typeof args[args.length - 1]]));
+      socket.on('legacy', (p, cb) => cb(p + 1));
+    });
+    const conn = nextConnection();
+    const s = client();
+    const clientSeen = [];
+    s.onAny((ev) => clientSeen.push(ev));
+    const socket = await conn;
+
+    await assert.rejects(s.timeout(2000).request('nope'), (e) => e instanceof RemoteError && e.code === 'NO_HANDLER');
+    assert.equal(await s.request('legacy', 1), 2);
+    s.emit('plain', 1);
+    await waitFor(() => serverSeen.length === 2);
+    // the request with a listener reaches onAny with its ack function, as in socket.io
+    assert.deepEqual(serverSeen, [['legacy', 'function'], ['plain', 'number']]);
+
+    await assert.rejects(socket.timeout(2000).request('nope'), (e) => e instanceof RemoteError && e.code === 'NO_HANDLER');
+    socket.emit('news', 1);
+    await waitFor(() => clientSeen.length === 1);
+    assert.deepEqual(clientSeen, ['news']);
+  });
+
   test('binary payloads', async () => {
     await setup();
     const conn = nextConnection();
@@ -286,6 +312,32 @@ describe('reconnection and recovery', () => {
     assert.deepEqual(sessions[1].got, ['queued while offline', 'request while offline']);
     assert.deepEqual(dropped, []);
     pending.catch(() => {});
+  });
+
+  test('buffered binary is a snapshot: changing the buffer after emit, then a session loss', async () => {
+    await setup({ sessionTimeout: 100, pingInterval: 100, pingTimeout: 100 });
+    proxy = await startProxy(env.port);
+    const sessions = [];
+    env.io.on('connection', (socket) => {
+      const got = [];
+      sessions.push({ socket, got });
+      socket.on('bin', (b) => got.push([...b]));
+    });
+    const s = client({}, { viaProxy: true });
+    await once(s, 'connect');
+    proxy.refuse(true);
+    proxy.kill();
+    await waitFor(() => !s.connected);
+    const buf = new Uint8Array([1, 2, 3]);
+    s.emit('bin', buf); // never transmitted: re-sequenced into the new session
+    buf.fill(0); // the application reuses its buffer
+    await waitFor(() => sessions[0].socket.disconnected, 2000);
+    const reconnected = once(s, 'connect');
+    proxy.refuse(false);
+    await reconnected;
+    assert.equal(s.recovered, false);
+    await waitFor(() => sessions.length === 2 && sessions[1].got.length === 1);
+    assert.deepEqual(sessions[1].got, [[1, 2, 3]]);
   });
 
   test('message sent but not acknowledged before the session is lost is dropped and reported', async () => {

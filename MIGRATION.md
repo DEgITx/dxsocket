@@ -147,7 +147,7 @@ polling is used only after repeated WebSocket failures. `transports: ['websocket
 | `socket.join`, `leave`, `to`, `in`, `except`, `broadcast` | same |
 | `socket.volatile.emit` | same |
 | `socket.compress(bool)` | accepted, no effect |
-| `socket.onAny`, `prependAny`, `offAny`, `listenersAny` | same |
+| `socket.onAny`, `prependAny`, `offAny`, `listenersAny` | same, but `onAny` does not answer requests: one without a handler or `on()` listener fails with `NO_HANDLER` |
 | `socket.onAnyOutgoing` and friends | — |
 | `socket.use((packet, next) => ...)` | — (planned) |
 | `socket.disconnect(close)` | `socket.disconnect()` (ends the session) |
@@ -174,7 +174,7 @@ polling is used only after repeated WebSocket failures. `transports: ['websocket
 | `socket.connect()`, `open()`, `disconnect()`, `close()` | same (`disconnect()` ends the session) |
 | `socket.emit`, `send`, `timeout`, `volatile`, `emitWithAck` | same; also `socket.request()` |
 | `socket.on(ev, (...args, cb) => ...)` | same; or `socket.handle(name, fn)` |
-| `socket.onAny` & co. | same |
+| `socket.onAny` & co. | same (does not answer requests, see the server table) |
 | `socket.sendBuffer` | `socket.bufferedCount` |
 | `connect`, `connect_error`, `disconnect` events | same; `disconnect` reasons: `io server disconnect`, `io client disconnect`, `ping timeout`, `transport close`, `transport error`, or the server's close reason |
 | `socket.io.on('reconnect_attempt' \| 'reconnect' \| ...)` (Manager) | — (use `connect_error` / `connect`) |

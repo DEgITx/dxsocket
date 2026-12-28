@@ -70,7 +70,7 @@ const DEFAULTS = {
   WebSocket: undefined,
 };
 
-/** HTTP body limit assumed before the server told us its maxPayload. */
+/** maxPayload assumed for the HTTP transport before the server told us its own. */
 const DEFAULT_HTTP_LIMIT = 1024 * 1024;
 /** Concurrent HTTP requests carrying messages. */
 const MAX_HTTP_IN_FLIGHT = 4;
@@ -93,17 +93,46 @@ function newId() {
 }
 
 /**
- * @typedef {object} OutEntry an outbound reliable message
+ * Lets the attachments of a binary tail point into its encoded message, so the bytes are kept
+ * once, and later changes to the application's buffers do not affect what is sent.
+ * @param {import('../shared/codec.js').Tail} tail
+ * @param {Uint8Array} data `encodeWithTail(..., tail)`
+ * @returns {import('../shared/codec.js').Tail}
+ */
+function rebaseAttachments(tail, data) {
+  if (!tail.binary) return tail;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let off = 5 + view.getUint32(1);
+  const atts = tail.atts.map(() => {
+    const len = view.getUint32(off);
+    const a = data.subarray(off + 4, off + 4 + len);
+    off += 4 + len;
+    return a;
+  });
+  return { binary: true, text: tail.text, atts };
+}
+
+/**
+ * @typedef {object} OutEntry an outbound reliable message. Text messages keep only their tail
+ *   (the full text is rebuilt for each send); binary ones keep their encoded bytes.
  * @property {number} seq
  * @property {number} type
  * @property {import('../shared/codec.js').Tail} tail
- * @property {string | Uint8Array} data
+ * @property {Uint8Array | undefined} bin encoded binary message
  * @property {number} size
  * @property {boolean} sent transmitted at least once in the current session
  * @property {boolean} inFlight carried by an HTTP request that has not completed
- * @property {string} [event]
- * @property {unknown[]} [args]
+ * @property {string} [event] kept only for `onDrop`
+ * @property {unknown[]} [args] kept only for `onDrop`
  */
+
+/**
+ * @param {OutEntry} e
+ * @returns {string | Uint8Array}
+ */
+function encodedEntry(e) {
+  return e.bin ?? encodeWithTail(e.type, e.seq, e.tail);
+}
 
 /**
  * @typedef {object} Pending
@@ -504,7 +533,7 @@ export class Socket extends Emitter {
     // retransmit everything unacknowledged, including what is still in flight over HTTP
     for (let i = this.#outHead; i < this.#out.length; i++) {
       const e = this.#out[i];
-      this.#ws?.send(e.data);
+      this.#ws?.send(encodedEntry(e));
       e.sent = true;
     }
     this.#attempts = 0;
@@ -565,7 +594,7 @@ export class Socket extends Emitter {
     if (w.maxPayload > 0) this.#maxPayload = w.maxPayload;
     this.#onAck(w.ack);
     // Re-sequencing is only safe while nothing of the session reached the server.
-    if (!restored && w.ack === 0 && !this.#out.some((e) => e.sent)) this.#dropOversized();
+    if (!restored && w.ack === 0 && !this.#anySent()) this.#dropOversized();
     return { restored };
   }
 
@@ -708,7 +737,8 @@ export class Socket extends Emitter {
       }
       return;
     }
-    if (RESERVED_EVENTS.has(name) || (!this.hasListeners(name) && this.#any.length === 0)) {
+    // onAny() listeners observe; they do not answer requests (NO_HANDLER without a listener)
+    if (RESERVED_EVENTS.has(name) || !this.hasListeners(name)) {
       this.#sendAnswer(T.FAIL, [seq, { code: FailCode.NO_HANDLER, message: `no handler for "${name}"` }]);
       return;
     }
@@ -790,14 +820,16 @@ export class Socket extends Emitter {
   /** Sends pending messages (not already in flight) in one HTTP batch. */
   #flushHttp() {
     if (!this.#httpUsable() || this.#httpRetryTimer || this.#httpInFlight >= MAX_HTTP_IN_FLIGHT) return;
-    const limit = (this.#established ? Math.min(this.#maxPayload, 64 * 1024 * 1024) : DEFAULT_HTTP_LIMIT) - 512;
+    // Messages of a batch (5 bytes of framing each) stay within maxPayload; the server accepts
+    // bodies up to maxPayload + 64 KiB, which leaves room for HELLO (PROTOCOL.md §3.3).
+    const limit = this.#established ? this.#maxPayload : DEFAULT_HTTP_LIMIT;
     /** @type {OutEntry[]} */
     const batch = [];
     let size = 0;
     for (let i = this.#outHead; i < this.#out.length; i++) {
       const e = this.#out[i];
-      if (e.inFlight || e.size + 5 > limit) continue; // too large ones wait for the WebSocket
-      if (size + e.size + 5 > limit) break;
+      if (e.inFlight || e.size > limit) continue; // too large ones wait for the WebSocket / WELCOME
+      if (batch.length > 0 && size + e.size + 5 > limit) break;
       batch.push(e);
       size += e.size + 5;
     }
@@ -810,7 +842,9 @@ export class Socket extends Emitter {
   #poll() {
     if (!this.#pollMode || this.#polling || this.#httpRetryTimer || !this.#httpUsable()) return;
     this.#polling = true;
-    this.#httpSend([], this.#pingInterval, true);
+    // Until a response has told us we are connected, ask for an immediate answer: a long poll
+    // of a session with nothing to deliver would delay `connect` by a whole pingInterval.
+    this.#httpSend([], this.connected ? this.#pingInterval : 0, true);
   }
 
   /**
@@ -840,7 +874,7 @@ export class Socket extends Emitter {
         const auth = await this.#resolveAuth();
         if (auth !== undefined) hello.auth = auth;
       }
-      const { body, binary } = encodeBatch([JSON.stringify([T.HELLO, hello]), ...entries.map((e) => e.data)]);
+      const { body, binary } = encodeBatch([JSON.stringify([T.HELLO, hello]), ...entries.map(encodedEntry)]);
       const res = await globalThis.fetch(this.#httpUrl, {
         method: 'POST',
         headers: { 'Content-Type': binary ? 'application/octet-stream' : 'text/plain;charset=UTF-8' },
@@ -948,7 +982,13 @@ export class Socket extends Emitter {
 
   /** The server may have a session for us (even if its WELCOME has not arrived yet). */
   #sessionMayExist() {
-    return this.#established || this.#httpInFlight > 0 || this.#out.some((e) => e.sent);
+    return this.#established || this.#httpInFlight > 0 || this.#anySent();
+  }
+
+  /** Whether a buffered message has been transmitted in the current session. */
+  #anySent() {
+    for (let i = this.#outHead; i < this.#out.length; i++) if (this.#out[i].sent) return true;
+    return false;
   }
 
   /**
@@ -1010,6 +1050,7 @@ export class Socket extends Emitter {
     let head = this.#outHead;
     while (head < out.length && out[head].seq <= n) {
       this.#outBytes -= out[head].size;
+      out[head] = undefined; // release the payload now, not at the next compaction
       head++;
     }
     if (head === out.length) {
@@ -1093,8 +1134,12 @@ export class Socket extends Emitter {
     for (const e of entries) {
       const p = this.#pending.get(e.seq);
       e.seq = ++seq;
-      e.data = encodeWithTail(e.type, e.seq, e.tail);
-      e.size = byteLength(e.data);
+      const data = encodeWithTail(e.type, e.seq, e.tail);
+      e.size = byteLength(data);
+      if (typeof data !== 'string') {
+        e.bin = data;
+        e.tail = rebaseAttachments(e.tail, data);
+      }
       e.sent = false;
       e.inFlight = false;
       bytes += e.size;
@@ -1159,8 +1204,15 @@ export class Socket extends Emitter {
       throw new RangeError('dxsocket send buffer is full');
     }
     this.#outSeq = seq;
+    const bin = typeof data === 'string' ? undefined : data;
     /** @type {OutEntry} */
-    const entry = { seq, type, tail, data, size, sent: false, inFlight: false, event, args };
+    const entry = {
+      seq, type, tail: bin ? rebaseAttachments(tail, bin) : tail, bin, size, sent: false, inFlight: false,
+    };
+    if (o.onDrop) {
+      entry.event = event;
+      entry.args = args;
+    }
     this.#out.push(entry);
     this.#outBytes += size;
     if (this.#ws && this.#welcomed) {

@@ -4,7 +4,7 @@
 
 import { isUtf8 } from 'node:buffer';
 import { decodeBatch } from '../shared/codec.js';
-import { T } from '../shared/constants.js';
+import { HTTP_BODY_OVERHEAD, T } from '../shared/constants.js';
 import { ProtocolError } from '../shared/errors.js';
 import { parseHello } from './hello.js';
 import { packControl } from './packet.js';
@@ -40,7 +40,7 @@ export async function handleHttp(server, req, res) {
     if (!res.writableFinished) gone = true;
   });
 
-  const body = await readBody(req, opts.maxPayload);
+  const body = await readBody(req, opts.maxPayload + HTTP_BODY_OVERHEAD);
   if (body === undefined) return;
   if (body === null) return plain(res, 413, 'payload too large');
 

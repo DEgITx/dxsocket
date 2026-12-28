@@ -169,7 +169,8 @@ try {
 - Handlers: `io.handle(name, (socket, ...args) => result)` (shared, registered once),
   `socket.handle(name, (...args) => result)` (one socket, takes precedence), or socket.io-style
   `socket.on(name, (...args, ack) => ack(result))`. A request nobody handles fails at once with
-  `NO_HANDLER` instead of hanging until a timeout.
+  `NO_HANDLER` instead of hanging until a timeout. `onAny()` listeners only observe: they do not
+  count as handlers.
 - A thrown `RemoteError` reaches the caller with its `message`, `data` and code `APP`; any other
   error is reported to the server's `onError` and the caller gets `INTERNAL`.
 - `request()` / `emitWithAck()` return a promise of the first reply argument. `emit(name, ...args,

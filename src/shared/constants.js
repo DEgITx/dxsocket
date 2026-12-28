@@ -70,6 +70,12 @@ export const BIN_KEY = '$bin';
 /** Largest valid seq / ack. */
 export const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 
+/**
+ * HTTP request bodies may exceed maxPayload by this much: room for HELLO and the batch framing
+ * (PROTOCOL.md §3.3 "Body size").
+ */
+export const HTTP_BODY_OVERHEAD = 65536;
+
 /** Format of sid and token (PROTOCOL.md §5.3). */
 export const ID_RE = /^[A-Za-z0-9_-]{22,64}$/;
 

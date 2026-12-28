@@ -258,7 +258,10 @@ describe('HTTP transport', () => {
     assert.equal((await post([], { raw: 'not json' })).status, 400);
     assert.equal((await post([[T.EVENT, 1, 'x']])).status, 400);
     assert.equal((await post([[T.HELLO, {}], [T.PING, 0]])).status, 400);
-    assert.equal((await post([[T.HELLO, {}], [T.EVENT, 1, 'x', 'y'.repeat(3000)]])).status, 413);
+    // the body may exceed maxPayload by 64 KiB (HELLO, framing), each message may not
+    assert.equal((await post([[T.HELLO, {}], [T.EVENT, 1, 'x', 'y'.repeat(1900)],
+      [T.EVENT, 2, 'x', 'y'.repeat(1900)]])).status, 200);
+    assert.equal((await post([[T.HELLO, {}], [T.EVENT, 1, 'x', 'y'.repeat(2000 + 65536)]])).status, 413);
   });
 
   test('other request listeners still get their requests; CORS preflight', async () => {

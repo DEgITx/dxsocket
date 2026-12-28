@@ -19,3 +19,17 @@ First public release.
   Prebuilt bundles: `dist/dxsocket.mjs` (ES module) and `dist/dxsocket.js` (classic script,
   `window.dxsocket`).
 - TypeScript declarations (`types/`).
+
+### Fixed before release
+
+- HTTP transport: a message close to `maxPayload` could not fit in a request next to `HELLO` and
+  blocked the stream of a long-polling client. Request bodies may now exceed `maxPayload` by
+  64 KiB (PROTOCOL.md §3.3 "Body size").
+- Long polling: the first poll of a client that is not connected yet is answered at once, so
+  `connect` no longer waits up to `pingInterval` when the server has nothing to send.
+- `onAny()` listeners no longer count as request handlers: a request without a handler or `on()`
+  listener fails with `NO_HANDLER` instead of hanging (both sides).
+- Client: acknowledged messages are released at once; a buffered message keeps one copy of its
+  payload (the application's arguments only when `onDrop` is set), and binary data is copied at
+  `emit`, so changing the buffer afterwards does not affect what is sent, also after a session
+  loss.

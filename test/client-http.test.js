@@ -151,7 +151,16 @@ describe('client over HTTP', { timeout: 10000 }, () => {
     env = await startServer({ ackDelay: 10, pingInterval: 300, pingTimeout: 300 });
     env.io.handle('who', (socket) => socket.transport);
     const conn = new Promise((r) => env.io.once('connection', r));
-    const s = client({ WebSocket: BlockedWebSocket, pollAfter: 2 });
+    let attempts = 0;
+    const s = client({
+      WebSocket: class extends BlockedWebSocket {
+        constructor() {
+          super();
+          attempts++;
+        }
+      },
+      pollAfter: 2,
+    });
     const errors = [];
     s.on('connect_error', (e) => errors.push(e.message));
     await new Promise((r) => s.once('connect', r));
@@ -171,7 +180,7 @@ describe('client over HTTP', { timeout: 10000 }, () => {
     assert.equal(socket.connected, true);
     await sleep(700); // longer than pingInterval + pingTimeout: polls keep the session active
     assert.equal(socket.connected, true);
-    assert.equal(errors.length > 2, true, 'the WebSocket keeps being retried');
+    assert.ok(attempts > errors.length, 'the WebSocket keeps being retried');
   });
 
   test('disconnect() over HTTP ends the server session', async () => {
@@ -205,5 +214,24 @@ describe('client over HTTP', { timeout: 10000 }, () => {
     const r = await s.request('len', new Uint8Array(1000));
     assert.equal(r.len, 1000);
     assert.deepEqual([...r.back], [7, 8]);
+  });
+
+  test('long polling: a message of up to maxPayload fits in a request with HELLO', async () => {
+    env = await startServer({ maxPayload: 4096 });
+    const got = [];
+    env.io.on('connection', (socket) => socket.onAny((ev, x) => got.push([ev, x.length ?? x])));
+    const s = client({ WebSocket: BlockedWebSocket, pollAfter: 1 });
+    const t0 = Date.now();
+    await new Promise((r) => s.once('connect', r));
+    assert.equal(s.transport, 'http');
+    // the first poll is answered at once, not after pingInterval (25 s by default)
+    assert.ok(Date.now() - t0 < 2000);
+    const big = 'x'.repeat(4096 - 40); // encoded: just under maxPayload
+    s.emit('big', big);
+    s.emit('small', 1);
+    s.emit('big', big); // the next batch: one more near-limit message
+    await waitFor(() => got.length === 3);
+    assert.deepEqual(got, [['big', big.length], ['small', 1], ['big', big.length]]);
+    assert.equal(s.bufferedCount, 0);
   });
 });

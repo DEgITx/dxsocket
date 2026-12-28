@@ -27,6 +27,8 @@ goes into the library.
 | Large uploads | Not a library feature: app-level chunks over reliable messages (no retry logic needed — chunks survive reconnects) or a plain HTTP upload; keep `maxPayload` moderate to avoid head-of-line blocking |
 | Closing beacon | On final `pagehide` the client sends `[HELLO, CLOSE]` by `sendBeacon` always (first), plus CLOSE over the WebSocket; a closing batch that cannot resume never creates a session |
 | Browser global | The classic-script bundle defines `window.dxsocket` (`dxsocket.io()`), not `window.io`, so socket.io's client can be loaded on the same page during a migration |
+| HTTP body size | `maxPayload + 64 KiB`: a message of up to `maxPayload` always fits next to `HELLO`; clients keep the messages of a batch within `maxPayload` |
+| `onAny()` and requests | Observers only, not handlers: a request with no handler or `on()` listener fails with `NO_HANDLER` (fail-fast beats a catch-all that may never answer) |
 | Outbound buffer limits | Server: 10000 messages / max(16 MiB, maxPayload) per session, also while connected (unacknowledged messages); exceeding them ends the session explicitly (`overflow`) rather than growing memory without bound |
 
 ## Stage 0 — Specification ✅ (draft)

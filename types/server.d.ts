@@ -254,6 +254,10 @@ export class Socket extends Emitter {
    */
   handle(name: string, fn: Handler): this;
   unhandle(name: string): this;
+  /**
+   * Listener for every incoming event (and request that has an `on()` listener, with its ack
+   * function last). Observes only: it does not answer requests.
+   */
   onAny(fn: (event: string, ...args: any[]) => void): this;
   prependAny(fn: (event: string, ...args: any[]) => void): this;
   offAny(fn?: (event: string, ...args: any[]) => void): this;

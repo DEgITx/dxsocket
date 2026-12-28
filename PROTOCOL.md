@@ -106,6 +106,14 @@ messages. The first message MUST be `HELLO` (§4.1); then any number of `EVENT`,
 - Otherwise: `Content-Type: application/octet-stream`, body = sequence of records until the end:
   `kind (uint8: 0x00 text, 0x01 binary) | length (uint32 BE) | message bytes (§3.1)`.
 
+**Body size.** Every message of a batch is at most `maxPayload` bytes (§9); the body also carries
+`HELLO` and the framing. Servers MUST accept request bodies of up to `maxPayload + 65536` bytes
+and answer `413` beyond that. A client keeps the messages of a batch, counted with 5 bytes of
+framing each, within `maxPayload` bytes, except that a single message is always sent alone when it
+does not fit with others; the remaining 64 KiB are for `HELLO`, so `HELLO.auth` sent over HTTP
+SHOULD stay well below that. Before its first `WELCOME` a client does not know `maxPayload` and
+SHOULD assume 1 MiB (larger messages wait for the `WELCOME`).
+
 **Response.** HTTP `200`, same encoding rules. The first message is `WELCOME` (or `ERROR`),
 followed by the server's reliable messages with `seq > HELLO.ack`, **contiguous and in
 ascending order**, possibly including messages already sent over the WebSocket. If the server
@@ -210,7 +218,7 @@ for WebSocket-only clients).
 | `ack` | Last seq the server accepted from the client in this session (`0` for a new session). |
 | `pingInterval`, `pingTimeout` | Heartbeat parameters, ms (§7). |
 | `sessionTimeout` | How long the server keeps a session without any transport activity, ms. |
-| `maxPayload` | Maximum size of one encoded message in bytes; also the maximum HTTP body size. Applies to both directions. |
+| `maxPayload` | Maximum size of one encoded message in bytes. Applies to both directions. HTTP request bodies may exceed it by up to 65 536 bytes (§3.3). |
 | `more` | HTTP only: the response was truncated, poll again. |
 
 After `WELCOME` on a WebSocket, each side **retransmits**, in order, all buffered reliable
@@ -423,8 +431,8 @@ messages across transports.
 
 ### 6.6 Buffer limits
 
-- **Server**: per-session outbound buffer limit (implementation defaults: 1 000 messages and
-  `max(4 MiB, maxPayload)`). When exceeded the session can no longer guarantee delivery and is
+- **Server**: per-session outbound buffer limit (implementation defaults: 10 000 messages and
+  `max(16 MiB, maxPayload)`). When exceeded the session can no longer guarantee delivery and is
   terminated: `CLOSE` code 3 if a WebSocket is attached, otherwise the session is dropped and the
   next resume gets `reason: "overflow"`.
 - **Client**: when its outbound buffer is full (defaults: 10 000 messages, 64 MiB), new emits fail
@@ -499,7 +507,7 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
 
 - A message larger than `maxPayload` MUST NOT be sent: implementations MUST report the error to the
   application at emit time. A received oversized message → `CLOSE` code 3 (resending it on resume
-  would loop forever); over HTTP the server answers `413`.
+  would loop forever); over HTTP the server answers `413` to a body over the limit of §3.3.
 - Malformed JSON, unknown type, wrong field types, bad placeholders → `CLOSE` code 2 (over HTTP:
   `400`).
 

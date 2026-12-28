@@ -320,8 +320,9 @@ export class Socket extends Emitter {
       return;
     }
 
-    const hasListeners = !RESERVED_EVENTS.has(name) && (this.hasListeners(name) || this.#any.length > 0);
-    if (!hasListeners) {
+    // onAny() listeners observe; they do not answer requests, so without a listener for this
+    // name the requester gets NO_HANDLER instead of waiting for its timeout
+    if (RESERVED_EVENTS.has(name) || !this.hasListeners(name)) {
       session.fail(seq, { code: FailCode.NO_HANDLER, message: `no handler for "${name}"` });
       return;
     }
