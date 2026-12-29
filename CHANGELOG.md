@@ -27,6 +27,8 @@
   the maximum size, and a request with dropped messages is answered at once (PROTOCOL.md §3.3).
 - A socket that joined rooms in a middleware stayed in them when it was refused or its client left
   meanwhile: it was never released, and broadcasts filled its buffer.
+- `probe()`, also called on page events, tried again at once although the server had asked to wait
+  (`retryAfter`).
 - Several replies near `maxPayload` could end the session with `buffer overflow`. `maxBufferedBytes` is now
   max(16 MiB, 4 × `maxPayload`) by default.
 - A late final refusal over one transport closed the session that the other one had opened meanwhile.

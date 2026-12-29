@@ -301,8 +301,8 @@ closes the transport with code `4403` after sending it.
   application decides.
 - With `retryAfter` the client keeps its session ids and its outbound buffer and SHOULD try again by
   itself, after `retryAfter` ms **plus** the usual backoff (§8.1). It MUST NOT try earlier over the same
-  transport, also when a shorter delay was already running. The random part of the backoff matters: clients
-  refused together (a database is down) must not come back together.
+  transport, also when a shorter delay was already running or on a liveness event (§7). The random part of
+  the backoff matters: clients refused together (a database is down) must not come back together.
 - An `ERROR` answering an HTTP batch means that no message of the batch was processed: they do not
   count as transmitted (§8.3), unless they were sent over a WebSocket meanwhile.
 - An `ERROR` answering a `HELLO` without `create` also means that the session no longer exists. A client
@@ -557,7 +557,8 @@ messages across transports.
 
 `delay = min(maxDelay, baseDelay · 2^attempt) · random(1 − jitter, 1]`. Recommended defaults:
 `baseDelay = 1000`, `maxDelay = 5000`, `jitter = 0.5`. The attempt counter is reset after a
-successful `WELCOME`; the next attempt is made immediately on a liveness event (§7).
+successful `WELCOME`; the next attempt is made immediately on a liveness event (§7), unless the delay
+comes from `ERROR.retryAfter` (§4.3).
 
 ### 8.2 Leaving the page
 

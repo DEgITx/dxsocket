@@ -119,7 +119,8 @@ export class Socket extends Emitter {
   /**
    * Checks the connection now (PING, reconnect at once unless something arrives within
    * `probeTimeout`). Called automatically on page events; native wrappers call it when the app
-   * returns to the foreground or the network changes.
+   * returns to the foreground or the network changes. After a temporary refusal it does not try
+   * again before `retryAfter` has passed.
    */
   probe(): void;
 

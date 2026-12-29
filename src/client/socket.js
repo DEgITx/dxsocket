@@ -276,6 +276,8 @@ export class Socket extends Emitter {
   #probeTimer = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
   #reconnectTimer = null;
+  /** When it fires. */
+  #reconnectAt = 0;
   /** `#reconnectTimer` waits for the `retryAfter` of a refusal. */
   #reconnectRefused = false;
   /** @type {ReturnType<typeof setTimeout> | null} */
@@ -401,16 +403,18 @@ export class Socket extends Emitter {
 
   /**
    * Checks the connection now: if the WebSocket is open, sends PING and reconnects immediately
-   * unless something arrives within `probeTimeout`; if it is down, reconnects immediately.
+   * unless something arrives within `probeTimeout`; if it is down, reconnects immediately, but
+   * not before the `retryAfter` of a refusal has passed.
    * Called automatically on page visibility/online/pageshow events; native wrappers can call it
    * when the app returns to the foreground or the network changes.
    */
   probe() {
     if (!this.#active || this.#frozen) return;
     if (!this.#ws) {
-      this.#clearReconnect();
-      this.#open();
-      this.#retryHttpNow();
+      // The clock, not only the timers: they may stand still while the device sleeps.
+      const now = Date.now();
+      if (!this.#reconnectRefused || now >= this.#reconnectAt) this.#open();
+      if (!this.#httpRefused || now >= this.#httpRetryAt) this.#retryHttpNow();
       return;
     }
     if (!this.#welcomed || this.#probeTimer) return;
@@ -592,9 +596,10 @@ export class Socket extends Emitter {
     const n = this.#attempts++;
     // added, not the maximum: clients refused together must not come back together
     const delay = Math.min(MAX_DELAY, minDelay + (immediate ? 0 : this.#backoff(n)));
+    this.#reconnectAt = Date.now() + delay;
     this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      if (this.#active && !this.#ws) this.#open();
+      this.#clearReconnect();
+      if (this.#active && !this.#ws && !this.#frozen) this.#open();
     }, delay);
     this.#reconnectRefused = minDelay > 0;
   }
@@ -1603,7 +1608,7 @@ export class Socket extends Emitter {
     if (e.persisted) {
       // Into bfcache: keep the session, drop the transports, resume on pageshow.
       this.#frozen = true;
-      this.#clearReconnect();
+      if (!this.#reconnectRefused) this.#clearReconnect(); // `retryAfter` still applies on pageshow
       this.#stopPollTimer();
       for (const c of this.#httpControllers) c.abort();
       const wasConnected = this.connected;

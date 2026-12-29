@@ -278,6 +278,7 @@ test('chaos: middlewares that refuse temporarily or hang', { timeout: 60000 }, a
     while (on) {
       await sleep(40 + Math.random() * 120);
       proxy.kill();
+      for (const s of clients) if (Math.random() < 0.3) s.probe();
     }
   })();
   try {

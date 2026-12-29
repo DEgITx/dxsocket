@@ -177,6 +177,53 @@ describe('scenarios', { timeout: 10000 }, () => {
     assert.equal(socket.transport, 'websocket');
   });
 
+  test('page events do not cut the retryAfter of a refusal short', async () => {
+    await setup();
+    let refused = 0;
+    let down = true;
+    env.io.use((socket, next) => {
+      if (!down) return next();
+      refused++;
+      next(Object.assign(new Error('busy'), { retryAfter: 700 }));
+    });
+    const s = client();
+    s.emit('x');
+    await waitFor(() => refused === 2); // over both transports
+    const t0 = Date.now();
+    await sleep(50);
+    for (let i = 0; i < 3; i++) {
+      page.online();
+      page.visibility('visible');
+      page.hide(true);
+      await sleep(30);
+      page.show(true);
+      await sleep(30);
+    }
+    assert.equal(refused, 2);
+    down = false;
+    await waitFor(() => s.connected);
+    assert.ok(Date.now() - t0 >= 650, `${Date.now() - t0} ms`);
+  });
+
+  test('after a long sleep of the device the retryAfter has passed, whatever the timers say', async () => {
+    await setup();
+    let refused = 0;
+    env.io.use((socket, next) => next(refused++ < 2
+      ? Object.assign(new Error('busy'), { retryAfter: 60000 }) : undefined));
+    const s = client();
+    s.emit('x');
+    await waitFor(() => refused === 2);
+    await sleep(50);
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 120000;
+      page.visibility('visible');
+      await waitFor(() => s.connected);
+    } finally {
+      Date.now = now;
+    }
+  });
+
   test('returning to a visible tab probes a dead transport', async () => {
     await setup({ pingInterval: 25000, pingTimeout: 25000 });
     const conn = nextConnection();
