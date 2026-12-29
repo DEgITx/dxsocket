@@ -444,7 +444,7 @@ export class Server {
     }
     const { session, resumed, reason, isNew } = r;
     this.#bind(t, session);
-    session.socket.conn = this.#connInfo(t.req, 'websocket');
+    session.socket.conn = this._connInfo(t.req, 'websocket');
     session.attach(t.ws, isNew ? 0 : h.ack, h.fragments, resumed, reason);
     if (isNew) session.nsp._onConnection(session.socket);
   }
@@ -498,7 +498,7 @@ export class Server {
     try {
       // the public id is never the client's choice: it is also a room name (PROTOCOL.md §5.3)
       session = new Session(this, nsp, newId(16), sid, token);
-      const socket = new Socket(nsp, session, this.#handshake(req, h.auth), this.#connInfo(req, 'websocket'));
+      const socket = new Socket(nsp, session, this.#handshake(req, h.auth), this._connInfo(req, 'websocket'));
       session.socket = socket;
       try {
         await nsp._runMiddlewares(socket);
@@ -567,10 +567,6 @@ export class Server {
    */
   _connInfo(req, transport) {
     return { transport, address: req.socket.remoteAddress ?? '', headers: req.headers };
-  }
-
-  #connInfo(req, transport) {
-    return this._connInfo(req, transport);
   }
 
   // ---------------------------------------------------------------- internal
