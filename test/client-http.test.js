@@ -384,3 +384,20 @@ describe('session loss over HTTP', { timeout: 10000 }, () => {
     assert.equal(s.recovered, false);
   });
 });
+
+describe('answers without a WebSocket', { timeout: 10000 }, () => {
+  /** A WebSocket stuck in the handshake: neither opens nor fails. */
+  const Stuck = slowWebSocket(new Promise(() => {}));
+
+  test('a WebSocket stuck in the handshake: long polling after pollTimeout', async () => {
+    env = await startServer({ ackDelay: 10 });
+    const s = client({ WebSocket: Stuck, pollTimeout: 100 });
+    const t0 = Date.now();
+    await new Promise((r) => s.once('connect', r));
+    assert.ok(Date.now() - t0 >= 90);
+    assert.equal(s.transport, 'http');
+    const pushed = new Promise((r) => s.once('push', r));
+    env.io.emit('push', 1);
+    assert.equal(await pushed, 1);
+  });
+});

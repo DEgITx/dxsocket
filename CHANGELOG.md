@@ -4,6 +4,8 @@
 
 ### Added and changed
 
+- **`pollTimeout`** (client, 5 s). A WebSocket handshake that hangs without an error delayed long polling by
+  up to three connection timeouts (a minute).
 - An event sent to a name that only has a `handle()` handler was silently ignored. It now runs the
   handler, without a reply (both sides); a `RemoteError` thrown by it is ignored.
 

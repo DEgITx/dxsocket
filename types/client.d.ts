@@ -52,6 +52,11 @@ export interface ClientOptions {
   httpWait?: number;
   /** Failed WebSocket attempts in a row before long polling (the WebSocket keeps being retried), default 3. */
   pollAfter?: number;
+  /**
+   * ms without an open WebSocket before long polling, even if no attempt has failed yet (some
+   * networks swallow the handshake), default 5000; `Infinity` turns this off.
+   */
+  pollTimeout?: number;
   /** Send cookies with cross-origin HTTP requests, default false. */
   withCredentials?: boolean;
   /** React to page visibility/online/pageshow/pagehide events (browsers), default true. */

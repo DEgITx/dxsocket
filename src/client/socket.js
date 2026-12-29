@@ -41,6 +41,8 @@ const emitLocal = Emitter.prototype.emit;
  *   so their replies come back in the same response, default 10000
  * @property {number} [pollAfter] consecutive failed WebSocket attempts before switching to long
  *   polling (the WebSocket keeps being retried), default 3
+ * @property {number} [pollTimeout] ms without an open WebSocket before switching to long polling,
+ *   even if no attempt has failed yet (some networks swallow the handshake), default 5000
  * @property {boolean} [withCredentials] send cookies with cross-origin HTTP requests, default false
  * @property {boolean} [lifecycle] listen to page visibility/online/pageshow/pagehide events,
  *   default true (browsers only)
@@ -68,6 +70,7 @@ const DEFAULTS = {
   http: true,
   httpWait: 10000,
   pollAfter: 3,
+  pollTimeout: 5000,
   withCredentials: false,
   lifecycle: true,
   WebSocket: undefined,
@@ -273,6 +276,8 @@ export class Socket extends Emitter {
   #httpRetryTimer = null;
   #httpFailures = 0;
   #pollMode = false;
+  /** Switches to long polling when the WebSocket does not open in time. @type {ReturnType<typeof setTimeout> | null} */
+  #pollTimer = null;
   /** The long poll in flight. @type {AbortController | null} */
   #poller = null;
 
@@ -396,6 +401,7 @@ export class Socket extends Emitter {
   #open() {
     this.#clearReconnect();
     this.#ensureIds();
+    this.#startPollTimer();
     const WS = this.#opts.WebSocket ?? globalThis.WebSocket;
     /** @type {WebSocket} */
     let ws;
@@ -511,10 +517,28 @@ export class Socket extends Emitter {
 
   #onWsAttemptFailed() {
     this.#wsFailures++;
-    if (this.#opts.http && !this.#pollMode && this.#wsFailures >= this.#opts.pollAfter) {
-      this.#pollMode = true;
-      this.#poll();
-    }
+    if (this.#wsFailures >= this.#opts.pollAfter) this.#enterPollMode();
+  }
+
+  #enterPollMode() {
+    if (!this.#opts.http || this.#pollMode) return;
+    this.#stopPollTimer();
+    this.#pollMode = true;
+    this.#poll();
+  }
+
+  #startPollTimer() {
+    const ms = this.#opts.pollTimeout;
+    if (!this.#opts.http || this.#pollMode || this.#pollTimer || !Number.isFinite(ms)) return;
+    this.#pollTimer = setTimeout(() => {
+      this.#pollTimer = null;
+      if (this.#httpUsable()) this.#enterPollMode();
+    }, ms);
+  }
+
+  #stopPollTimer() {
+    if (this.#pollTimer) clearTimeout(this.#pollTimer);
+    this.#pollTimer = null;
   }
 
   #scheduleReconnect(immediate) {
@@ -524,6 +548,7 @@ export class Socket extends Emitter {
       if (this.#pollMode) return; // long polling keeps the client connected
       this.#active = false;
       this.#listen(false);
+      this.#stopPollTimer();
       return;
     }
     const n = this.#attempts++;
@@ -616,6 +641,7 @@ export class Socket extends Emitter {
     }
     this.#attempts = 0;
     this.#wsFailures = 0;
+    this.#stopPollTimer();
     this.#pollMode = false;
     this.#lastRecvAt = Date.now();
     const period = Math.max(10, Math.min(1000, (this.#pingInterval + this.#pingTimeout) >> 2));
@@ -1105,6 +1131,7 @@ export class Socket extends Emitter {
     this.#httpControllers.clear();
     if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
     this.#httpRetryTimer = null;
+    this.#stopPollTimer();
     this.#pollMode = false;
     this.#poller = null;
     this.#httpFailures = 0;
@@ -1381,6 +1408,7 @@ export class Socket extends Emitter {
       // Into bfcache: keep the session, drop the transports, resume on pageshow.
       this.#frozen = true;
       this.#clearReconnect();
+      this.#stopPollTimer();
       for (const c of this.#httpControllers) c.abort();
       const wasConnected = this.connected;
       this.#dropTransport(WsCode.NORMAL);

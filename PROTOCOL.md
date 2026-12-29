@@ -556,7 +556,8 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
 - **WebSocket not open** (starting, reconnecting, probing) → reliable messages are sent at once in
   an HTTP batch (`wait` ≈ 10 000 so replies come back in the same response). Messages emitted in
   the same tick are batched together.
-- **WebSocket repeatedly fails** (e.g. 3 attempts, or blocked by a proxy) → in addition keep one
+- **WebSocket repeatedly fails** (e.g. 3 attempts, or blocked by a proxy) **or is not open after a few
+  seconds** (e.g. 5 s: some networks swallow the handshake without an error) → in addition keep one
   long poll (batch with no requests, `wait = pingInterval`) in flight to receive pushes, and keep
   retrying the WebSocket with backoff in the background.
 - Server pushes during a short WebSocket outage are not lost: they stay in the session buffer and
