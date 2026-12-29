@@ -164,8 +164,9 @@ completes the creation of the session first and then closes it, §5.3.)
 **When the server responds.** `HELLO.wait` (ms, default `0`, the server MAY cap it; recommended
 cap 30 000) is how long the server may hold the response. It responds as soon as one of:
 
-1. the batch contained at least one `REQUEST`, and all of them have been accepted and answered
-   (`REPLY` or `FAIL`);
+1. the batch contained at least one `REQUEST`, and at least one of them has been accepted and
+   answered (`REPLY` or `FAIL`). While others are unanswered the server SHOULD wait a little for
+   them (recommended: 10 ms), but a slow request MUST NOT delay the answers of the others;
 2. the batch contained no `REQUEST`, and there is at least one outbound reliable message with
    `seq > HELLO.ack` (with `wait = 0` this degenerates to "respond immediately");
 3. `wait` has elapsed;
@@ -175,6 +176,11 @@ cap 30 000) is how long the server may hold the response. It responds as soon as
 The server SHOULD wait a few milliseconds after the condition becomes true to coalesce
 messages. So: a batch with requests and `wait > 0` is an ordinary request/response round trip
 (one RTT); a batch without requests and `wait > 0` is a **long poll**.
+
+**Missing answers.** A response may arrive without the answers of some requests that the server has
+accepted (`seq ≤ WELCOME.ack`). While there are such requests and no WebSocket is open, the client
+SHOULD keep one long poll (`wait = pingInterval`, never 0) in flight to receive their answers as soon
+as they are ready. If the client limits the number of concurrent requests, long polls SHOULD NOT count.
 
 **Inbound ordering.** Concurrent HTTP requests may arrive out of order. The server SHOULD hold
 reliable messages with `seq > expected` received over HTTP and accept them once the gap is filled.
@@ -560,6 +566,7 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
   seconds** (e.g. 5 s: some networks swallow the handshake without an error) → in addition keep one
   long poll (batch with no requests, `wait = pingInterval`) in flight to receive pushes, and keep
   retrying the WebSocket with backoff in the background.
+- When the WebSocket opens, a long poll still in flight is useless: abort it.
 - Server pushes during a short WebSocket outage are not lost: they stay in the session buffer and
   arrive in any HTTP response or after the WebSocket resumes.
 

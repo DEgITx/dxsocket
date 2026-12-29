@@ -129,3 +129,60 @@ async function runChaos({ flakyWs }) {
     await new Promise((r) => env.io.close(() => r()));
   }
 }
+
+for (const pollTimeout of [Infinity, 20]) test(`chaos: slow requests while the WebSocket never opens, ${pollTimeout === 20 ? 'with' : 'without'} long polling`, { timeout: 60000 }, async () => {
+  const env = await startServer({ ackDelay: 5 });
+  const proxy = await startProxy(env.port);
+  const calls = new Map();
+  env.io.handle('slow', async (socket, n) => {
+    calls.set(n, (calls.get(n) ?? 0) + 1);
+    await sleep(n % 3 === 0 ? 0 : Math.random() * 250);
+    return n * 2;
+  });
+  const got = [];
+  env.io.on('connection', (socket) => socket.on('c', (n) => {
+    got.push(n);
+    socket.emit('push', n); // carried by whichever response comes first
+  }));
+  const s = io(`http://127.0.0.1:${proxy.port}`, {
+    // stuck in the handshake; without long polling only the answers themselves are awaited
+    WebSocket: /** @type {any} */ (class { readyState = 0; send() {} close() {} }),
+    pollTimeout,
+    httpWait: 100,
+  });
+  const pushed = [];
+  s.on('push', (n) => pushed.push(n));
+  let on = true;
+  let kills = 0;
+  const chaos = (async () => {
+    while (on) {
+      await sleep(30 + Math.random() * 90);
+      proxy.kill();
+      kills++;
+    }
+  })();
+  try {
+    const N = 300;
+    const replies = [];
+    for (let n = 0; n < N; n++) {
+      replies.push(s.request('slow', n));
+      s.emit('c', n);
+      if (n % 4 === 0) await sleep(20);
+    }
+    const seq = Array.from({ length: N }, (_, i) => i);
+    assert.deepEqual(await Promise.all(replies), seq.map((n) => n * 2));
+    assert.deepEqual([...calls.keys()], seq, 'accepted in order');
+    assert.ok([...calls.values()].every((c) => c === 1), 'executed once');
+    for (const t0 = Date.now(); pushed.length < N && Date.now() - t0 < 5000;) await sleep(20);
+    assert.deepEqual(got, seq);
+    assert.deepEqual(pushed, seq);
+    assert.ok(kills > 5, `${kills} kills`);
+    assert.equal(env.io.sockets.sockets.size, 1);
+  } finally {
+    on = false;
+    await chaos;
+    s.disconnect();
+    await proxy.close();
+    await env.close();
+  }
+});

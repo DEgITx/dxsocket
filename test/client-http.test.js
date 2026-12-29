@@ -389,6 +389,22 @@ describe('answers without a WebSocket', { timeout: 10000 }, () => {
   /** A WebSocket stuck in the handshake: neither opens nor fails. */
   const Stuck = slowWebSocket(new Promise(() => {}));
 
+  test('a slow request does not delay the others, and its answer comes as soon as it is ready', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let calls = 0;
+    env.io.handle('fast', (socket, x) => x);
+    env.io.handle('slow', async () => { calls++; await sleep(600); return 'slow'; });
+    const s = client({ WebSocket: Stuck, httpWait: 200 }); // the answer takes several polls
+    const t0 = Date.now();
+    const slow = s.request('slow').then((r) => [r, Date.now() - t0]);
+    assert.equal(await s.request('fast', 1), 1);
+    assert.ok(Date.now() - t0 < 400);
+    const [r, ms] = await slow;
+    assert.equal(r, 'slow');
+    assert.ok(ms < 1500, `took ${ms} ms`);
+    assert.equal(calls, 1);
+  });
+
   test('a WebSocket stuck in the handshake: long polling after pollTimeout', async () => {
     env = await startServer({ ackDelay: 10 });
     const s = client({ WebSocket: Stuck, pollTimeout: 100 });
@@ -399,5 +415,109 @@ describe('answers without a WebSocket', { timeout: 10000 }, () => {
     const pushed = new Promise((r) => s.once('push', r));
     env.io.emit('push', 1);
     assert.equal(await pushed, 1);
+  });
+
+  test('the answer of an accepted request is fetched over HTTP when the WebSocket is lost', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let release;
+    let calls = 0;
+    env.io.handle('slow', () => { calls++; return new Promise((r) => (release = () => r('done'))); });
+    let stuck = false;
+    const s = client({
+      WebSocket: class { constructor(url, p) { return new (stuck ? Stuck : slowWebSocket(0))(url, p); } },
+    });
+    await waitFor(() => s.connected);
+    const r = s.request('slow');
+    await waitFor(() => release && s.bufferedCount === 0); // accepted and acknowledged
+    stuck = true;
+    for (const x of env.io.sockets.sockets.values()) x._session.ws.terminate();
+    await waitFor(() => !s.connected);
+    release();
+    assert.equal(await r, 'done');
+    assert.equal(s.connected, false); // the WebSocket is still not there
+    assert.equal(calls, 1);
+  });
+
+  test('the poll ends when the WebSocket opens, and that is not a failure', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let release;
+    env.io.handle('slow', () => new Promise((r) => (release = () => r('done'))));
+    let requests = 0;
+    let inFlight = 0;
+    env.http.prependListener('request', (req, res) => {
+      requests++;
+      inFlight++;
+      res.on('close', () => inFlight--);
+    });
+    let open;
+    const s = client({ WebSocket: slowWebSocket(new Promise((r) => (open = r))), pollTimeout: 50 });
+    const log = [];
+    for (const e of ['connect', 'disconnect', 'connect_error']) s.on(e, (x) => log.push(`${e} ${x?.message ?? x ?? s.transport}`));
+    const r = s.request('slow');
+    // the batch with the request, and the long poll that follows the one that brought `connect`
+    await waitFor(() => s.connected && release && inFlight === 2 && requests >= 3);
+    const before = requests;
+    open();
+    await waitFor(() => s.transport === 'websocket' && inFlight === 1);
+    release();
+    assert.equal(await r, 'done');
+    await sleep(600); // longer than the delay after a failure
+    assert.equal(requests, before);
+    assert.deepEqual(log, ['connect http']);
+  });
+});
+
+describe('refusals, polls and giving up', { timeout: 15000 }, () => {
+  const Stuck = slowWebSocket(new Promise(() => {}));
+
+  /** A real WebSocket whose HELLO is delayed, or a stuck one while `net.stuck`. */
+  const switchable = (net, helloDelay = 0) => class {
+    constructor(url, protocol) {
+      if (net.stuck) return new Stuck(url, protocol);
+      const ws = new WebSocket(url, protocol);
+      const send = ws.send.bind(ws);
+      let first = helloDelay > 0;
+      ws.send = (d) => {
+        if (!first) return send(d);
+        first = false;
+        setTimeout(() => send(d), helloDelay);
+      };
+      return ws;
+    }
+  };
+  const serverSockets = () => [...env.io.sockets.sockets.values()];
+  const cut = () => { for (const x of serverSockets()) x._session.ws?.terminate(); };
+
+  test('httpWait: 0 does not make the client poll without a pause', async () => {
+    env = await startServer({ ackDelay: 10 });
+    env.io.handle('slow', async () => { await sleep(300); return 1; });
+    let requests = 0;
+    env.http.prependListener('request', () => requests++);
+    const s = client({ WebSocket: Stuck, httpWait: 0 });
+    assert.equal(await s.request('slow'), 1);
+    assert.ok(requests <= 3, `${requests} requests`);
+  });
+
+  test('a poll for an answer does not take the place of a batch', async () => {
+    env = await startServer({ ackDelay: 10 });
+    env.io.handle('slow', () => new Promise(() => {}));
+    env.io.handle('fast', () => 1);
+    const net = {};
+    const s = client({ WebSocket: switchable(net), httpWait: 3000 });
+    const slow = () => s.request('slow').catch(() => {});
+    await waitFor(() => s.connected);
+    slow();
+    await waitFor(() => s.bufferedCount === 0);
+    net.stuck = true;
+    cut();
+    await waitFor(() => !s.connected);
+    await sleep(30); // the poll is in flight
+    for (let i = 0; i < 3; i++) {
+      slow();
+      await sleep(20);
+    }
+    const t0 = Date.now();
+    assert.equal(await s.request('fast'), 1);
+    assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
   });
 });

@@ -366,3 +366,25 @@ describe('messages dropped beyond the window', () => {
     assert.equal((await send(5)).msgs[0][1].ack, 5);
   });
 });
+
+describe('batches with several requests', () => {
+  test('a slow request does not delay the answers of the others', async () => {
+    await setup();
+    env.io.handle('fast', () => 'f');
+    let release;
+    env.io.handle('slow', () => new Promise((r) => (release = () => r('s'))));
+    const { sid, token } = ids();
+    const t0 = Date.now();
+    const a = await post([
+      [T.HELLO, { sid, token, create: true, ack: 0, wait: 5000 }],
+      [T.REQUEST, 1, 'slow'], [T.REQUEST, 2, 'fast'], [T.REQUEST, 3, 'fast'],
+    ]);
+    assert.ok(Date.now() - t0 < 1000);
+    assert.equal(a.msgs[0][1].ack, 3);
+    assert.deepEqual(a.msgs.slice(1), [[T.REPLY, 1, 2, 'f'], [T.REPLY, 2, 3, 'f']]);
+    const poll = post([[T.HELLO, { sid, token, ack: 2, wait: 5000 }]]);
+    await sleep(20);
+    release();
+    assert.deepEqual((await poll).msgs.slice(1), [[T.REPLY, 3, 1, 's']]);
+  });
+});

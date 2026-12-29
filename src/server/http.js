@@ -12,6 +12,9 @@ import { packControl } from './packet.js';
 /** Message types a client may put in a batch after HELLO. */
 const ALLOWED = new Set([T.EVENT, T.REQUEST, T.REPLY, T.FAIL, T.VOLATILE, T.ACK, T.CLOSE]);
 
+/** How long answers wait for those of the other requests of their batch, ms (PROTOCOL.md §3.3). */
+const PARTIAL_DELAY = 10;
+
 const VERSION_RE = /[?&]v=1(?:&|$)/;
 
 /**
@@ -135,8 +138,9 @@ export async function handleHttp(server, req, res) {
  * @returns {Promise<void>}
  */
 function hold(session, ack, requests, wait, gone, res) {
+  const answered = (s) => session.isAnswered(s);
   const ready = () => session.closed || (requests.length > 0
-    ? requests.every((s) => session.isAnswered(s))
+    ? requests.every(answered)
     : session.hasOutboundAfter(ack));
   return new Promise((resolve) => {
     // setImmediate coalesces messages produced in the same tick
@@ -145,20 +149,26 @@ function hold(session, ack, requests, wait, gone, res) {
       return;
     }
     let done = false;
+    /** @type {NodeJS.Timeout | undefined} */
+    let partial;
+    const check = () => {
+      if (ready()) finish();
+      else if (!partial && requests.some(answered)) partial = setTimeout(finish, PARTIAL_DELAY);
+    };
     const finish = () => {
       if (done) return;
       done = true;
       off();
       clearTimeout(timer);
+      clearTimeout(partial);
       res.off('close', finish);
       setImmediate(resolve);
     };
-    const off = session.onHttpProgress(() => {
-      if (ready()) finish();
-    });
+    const off = session.onHttpProgress(check);
     const timer = setTimeout(finish, wait);
     res.on('close', finish);
     if (gone()) finish();
+    else check();
   });
 }
 

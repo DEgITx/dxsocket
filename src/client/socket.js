@@ -269,6 +269,8 @@ export class Socket extends Emitter {
 
   // HTTP transport
   #httpInFlight = 0;
+  /** Those of them that carry messages (not polls). */
+  #httpBatches = 0;
   /** @type {Set<AbortController>} */
   #httpControllers = new Set();
   #flushQueued = false;
@@ -512,6 +514,7 @@ export class Socket extends Emitter {
     if (this.#active) {
       this.#scheduleReconnect(immediate || (wasWs && reason === 'transport replaced'));
       this.#kickHttp();
+      this.#poll();
     }
   }
 
@@ -524,6 +527,7 @@ export class Socket extends Emitter {
     if (!this.#opts.http || this.#pollMode) return;
     this.#stopPollTimer();
     this.#pollMode = true;
+    this.#releasePoll(); // one that waits for answers would delay `connect`
     this.#poll();
   }
 
@@ -643,6 +647,7 @@ export class Socket extends Emitter {
     this.#wsFailures = 0;
     this.#stopPollTimer();
     this.#pollMode = false;
+    this.#releasePoll(); // everything comes over the WebSocket now
     this.#lastRecvAt = Date.now();
     const period = Math.max(10, Math.min(1000, (this.#pingInterval + this.#pingTimeout) >> 2));
     this.#liveTimer = setInterval(() => {
@@ -956,7 +961,7 @@ export class Socket extends Emitter {
 
   /** Sends pending messages (not already in flight) in one HTTP batch. */
   #flushHttp() {
-    if (!this.#httpUsable() || this.#httpRetryTimer || this.#httpInFlight >= MAX_HTTP_IN_FLIGHT) return;
+    if (!this.#httpUsable() || this.#httpRetryTimer || this.#httpBatches >= MAX_HTTP_IN_FLIGHT) return;
     // Messages of a batch (5 bytes of framing each) stay within maxPayload; the server accepts
     // bodies up to maxPayload + 64 KiB, which leaves room for HELLO (PROTOCOL.md §3.3).
     const limit = this.#established ? this.#maxPayload : DEFAULT_HTTP_LIMIT;
@@ -975,9 +980,28 @@ export class Socket extends Emitter {
     this.#httpSend(batch, hasRequests ? this.#opts.httpWait : 0, false);
   }
 
-  /** Keeps one long poll in flight while in fallback mode. */
+  /** Whether the server has accepted a request of ours whose answer has not arrived. */
+  #awaitsAnswer() {
+    const buffered = this.#out[this.#outHead];
+    for (const seq of this.#pending.keys()) return !buffered || seq < buffered.seq; // the oldest one
+    return false;
+  }
+
+  /** Aborts the long poll in flight, which is not a failure. */
+  #releasePoll() {
+    const ctrl = this.#poller;
+    this.#poller = null;
+    ctrl?.abort();
+  }
+
+  /** Keeps one long poll in flight in fallback mode and while an answer is awaited. */
   #poll() {
-    if (!this.#pollMode || this.#poller || this.#httpRetryTimer || !this.#httpUsable()) return;
+    if (this.#poller || this.#httpRetryTimer || !this.#httpUsable()) return;
+    if (!this.#pollMode) {
+      // not `httpWait`: it may be 0, and then the polls would follow each other without a pause
+      if (this.#awaitsAnswer()) this.#httpSend([], this.#pingInterval, true);
+      return;
+    }
     // Until a response has told us we are connected, ask for an immediate answer: a long poll
     // of a session with nothing to deliver would delay `connect` by a whole pingInterval.
     this.#httpSend([], this.connected ? this.#pingInterval : 0, true);
@@ -997,6 +1021,7 @@ export class Socket extends Emitter {
     /** The server cannot have processed the batch. */
     let notDelivered = false;
     this.#httpInFlight++;
+    if (entries.length > 0) this.#httpBatches++;
     const ctrl = new AbortController();
     this.#httpControllers.add(ctrl);
     if (isPoll) this.#poller = ctrl;
@@ -1046,6 +1071,8 @@ export class Socket extends Emitter {
       if (notDelivered && wasSent && epoch === this.#epoch) entries.forEach((e, i) => (e.sent = wasSent[i]));
       this.#httpControllers.delete(ctrl);
       this.#httpInFlight--;
+      if (entries.length > 0) this.#httpBatches--;
+      const released = isPoll && this.#poller !== ctrl;
       if (this.#poller === ctrl) this.#poller = null;
       if (epoch === this.#epoch) {
         for (const e of entries) e.inFlight = false;
@@ -1057,7 +1084,7 @@ export class Socket extends Emitter {
           if (pending) this.#httpRetryAfter(HTTP_RESEND_DELAY);
           this.#kickHttp();
           this.#poll();
-        } else if (this.#active) {
+        } else if (this.#active && !released) {
           this.#onHttpFailure();
         }
       } else {

@@ -221,8 +221,8 @@ run once per session (not on resume); a refusal reaches the client as `connect_e
 ### Transports and mobile
 
 - **HTTP first.** Until the WebSocket is open (page start, reconnects), messages are sent as HTTP
-  POST batches, and requests are answered in the same HTTP response. The WebSocket takes over
-  without duplicates as soon as it is up.
+  POST batches, and requests are answered in the same HTTP response; the answers of slow requests
+  follow without delaying the others. The WebSocket takes over without duplicates as soon as it is up.
 - **Long polling.** After `pollAfter` (3) failed WebSocket attempts in a row, or `pollTimeout` (5 s)
   without an open WebSocket, the client connects over long polling (`socket.transport === 'http'`) and
   keeps retrying the WebSocket.

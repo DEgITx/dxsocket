@@ -8,6 +8,9 @@
   up to three connection timeouts (a minute).
 - An event sent to a name that only has a `handle()` handler was silently ignored. It now runs the
   handler, without a reply (both sides); a `RemoteError` thrown by it is ignored.
+- HTTP transport: the answers of a batch waited for its slowest request. They are now sent as they become
+  ready, and the client polls for the rest (PROTOCOL.md §3.3). Update the client together with the server:
+  a 1.0.0 client does not poll for them, and gets them with its next request or the WebSocket.
 
 ### Fixed
 
