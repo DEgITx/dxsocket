@@ -619,6 +619,27 @@ export class Session {
       }
       ws.close(WsCode.NORMAL, '');
     }
+    this.#release();
+    this.server._forget(this, lostReason);
+    this.socket._onClose(reason);
+    this.#notifyHttp();
+  }
+
+  /**
+   * Drops a session that was refused or abandoned while it was being created: the application has
+   * not seen its "connection", so there is no "disconnect" either. What middlewares did with the
+   * socket is undone: a session that is not registered would never expire, but its rooms would keep
+   * it alive and fill its buffer.
+   */
+  discard() {
+    if (this.closed) return;
+    this.state = 'closed';
+    this.#release();
+    this.nsp._remove(this.socket);
+  }
+
+  /** Frees the buffers and fails pending requests of a session that has ended. */
+  #release() {
     this.#out = [];
     this.#outHead = 0;
     this.#outBytes = 0;
@@ -634,8 +655,5 @@ export class Session {
         this.server._reportError(e, this.socket, 'ack callback');
       }
     }
-    this.server._forget(this, lostReason);
-    this.socket._onClose(reason);
-    this.#notifyHttp();
   }
 }

@@ -495,6 +495,7 @@ export class Server {
     const token = clientIds ? /** @type {string} */ (h.token) : newId(18);
     let done = () => {};
     if (clientIds) this.#creating.set(sid, new Promise((r) => (done = r)));
+    let created = false;
     try {
       // the public id is never the client's choice: it is also a room name (PROTOCOL.md §5.3)
       session = new Session(this, nsp, newId(16), sid, token);
@@ -505,12 +506,17 @@ export class Server {
       } catch (err) {
         return { refused: { message: err?.message ?? String(err), data: err?.data } };
       }
+      if (session.closed) {
+        return { refused: { message: 'disconnected' } };
+      }
       if (!alive() || this.#closed) return null;
       this.#sessions.set(sid, session);
       nsp._add(socket);
       session.activateNew();
+      created = true;
       return { session, resumed: false, reason, isNew: true };
     } finally {
+      if (!created) session?.discard();
       if (clientIds) {
         this.#creating.delete(sid);
         done();

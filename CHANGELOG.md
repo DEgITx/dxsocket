@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A socket that joined rooms in a middleware stayed in them when it was refused or its client left
+  meanwhile: it was never released, and broadcasts filled its buffer.
+
 ## 1.0.0 — 2026-12-29
 
 First public release.

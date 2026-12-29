@@ -549,3 +549,39 @@ describe('data in the same packet as the upgrade request', () => {
     }
   });
 });
+
+describe('sessions that were never created', () => {
+  test('rooms joined in a middleware are left when the client is refused or gone', async () => {
+    await setup();
+    const seen = [];
+    env.io.use((socket, next) => {
+      socket.join('news');
+      seen.push(socket);
+      const { mode } = socket.handshake.auth;
+      if (mode === 'refuse') next(new Error('no'));
+      else if (mode === 'disconnect') next(void socket.disconnect());
+      else setTimeout(next, 50); // the client leaves meanwhile
+    });
+    let connections = 0;
+    env.io.on('connection', () => connections++);
+    for (const mode of ['refuse', 'disconnect']) {
+      const { welcome } = await client({ auth: { mode } });
+      assert.equal(welcome[0], T.ERROR);
+    }
+    const { c } = await client(null);
+    c.send([T.HELLO, { auth: { mode: 'leave' } }]);
+    await waitFor(() => seen.length === 3);
+    c.ws.close();
+    await sleep(120);
+    assert.equal(connections, 0);
+    assert.equal(env.io.sockets.sockets.size, 0);
+    assert.equal(env.io.sockets.rooms.size, 0);
+    // a middleware that goes on after the refusal cannot bring the socket back
+    for (const socket of seen) {
+      assert.equal(socket.disconnected, true);
+      socket.join('news');
+      assert.equal(socket.emit('x'), false);
+    }
+    assert.equal(env.io.sockets.rooms.size, 0);
+  });
+});
