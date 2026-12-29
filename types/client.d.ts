@@ -95,14 +95,18 @@ export class Socket extends Emitter {
 
   /** Connected; check `recovered` (and `lostReason`) to know whether server state survived. */
   on(event: 'connect', fn: () => void): this;
-  /** Connection refused by the server (middleware: `err.message`, `err.data`) or attempt failed. */
-  on(event: 'connect_error', fn: (err: Error & { data?: unknown }) => void): this;
+  /**
+   * Connection refused by the server (middleware: `err.message`, `err.data`; `err.retryAfter` if it is
+   * temporary: the client tries again after that time plus the usual backoff) or attempt failed.
+   * `socket.active` tells whether the client keeps trying.
+   */
+  on(event: 'connect_error', fn: (err: Error & { data?: unknown; retryAfter?: number }) => void): this;
   /** The transport went away (`transport close`, `ping timeout`, ...) or the session ended (`io server disconnect`, `io client disconnect`, `session lost`). */
   on(event: 'disconnect', fn: (reason: string) => void): this;
   /** Incoming event; the last argument is an ack callback when the server sent a request. */
   on(event: string, fn: (...args: any[]) => void): this;
   once(event: 'connect', fn: () => void): this;
-  once(event: 'connect_error', fn: (err: Error & { data?: unknown }) => void): this;
+  once(event: 'connect_error', fn: (err: Error & { data?: unknown; retryAfter?: number }) => void): this;
   once(event: 'disconnect', fn: (reason: string) => void): this;
   once(event: string, fn: (...args: any[]) => void): this;
 

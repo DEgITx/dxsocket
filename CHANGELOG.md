@@ -4,6 +4,10 @@
 
 ### Added and changed
 
+- **Temporary refusals.** A middleware may set `err.retryAfter` (ms, `ERROR.retryAfter`, PROTOCOL.md §4.3):
+  the client keeps its session ids and buffered messages and tries again after that time plus the usual
+  backoff. Any refusal used to stop it for good. Messages refused over HTTP do not count as transmitted. An
+  overflow of the outbound buffer while a middleware is running is a temporary refusal too.
 - **`pollTimeout`** (client, 5 s). A WebSocket handshake that hangs without an error delayed long polling by
   up to three connection timeouts (a minute).
 - An event sent to a name that only has a `handle()` handler was silently ignored. It now runs the

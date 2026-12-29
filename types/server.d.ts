@@ -61,9 +61,10 @@ export interface ServerOptions {
 /**
  * Connection middleware: runs once per session, before `connection` (not on resume). Calling
  * `next(err)`, throwing or rejecting refuses the client: it gets `connect_error` with
- * `err.message` and `err.data`, and does not reconnect.
+ * `err.message` and `err.data`, and does not reconnect — unless `err.retryAfter` (ms, ≥ 0) says that
+ * the refusal is temporary (e.g. a database is down): then it keeps trying by itself.
  */
-export type Middleware = (socket: Socket, next: (err?: Error & { data?: unknown }) => void) => void | Promise<void>;
+export type Middleware = (socket: Socket, next: (err?: Error & { data?: unknown; retryAfter?: number }) => void) => void | Promise<void>;
 
 /**
  * Shared request handler: `(socket, ...args)`; the (resolved) return value is the reply. Also called,

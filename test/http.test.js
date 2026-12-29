@@ -388,3 +388,17 @@ describe('batches with several requests', () => {
     assert.deepEqual((await poll).msgs.slice(1), [[T.REPLY, 3, 1, 's']]);
   });
 });
+
+describe('temporary refusal', () => {
+  test('ERROR carries retryAfter', async () => {
+    await setup();
+    let err;
+    env.io.use((s, next) => next(err));
+    const cases = [[250, 250], [0, 0], [-1, undefined], ['5', undefined], [Infinity, undefined], [undefined, undefined]];
+    for (const [value, sent] of cases) {
+      err = Object.assign(new Error('busy'), { retryAfter: value });
+      const r = await post([[T.HELLO, { ...ids(), create: true, ack: 0 }]]);
+      assert.deepEqual(r.msgs, [[T.ERROR, { message: 'busy', ...(sent === undefined ? {} : { retryAfter: sent }) }]]);
+    }
+  });
+});

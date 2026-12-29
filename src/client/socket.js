@@ -94,6 +94,22 @@ const HTTP_FAST_FAIL = 1000;
 const HTTP_MIN_UPLOAD_RATE = 16;
 /** Statuses with which the server rejects a batch before processing it. */
 const REJECTED_STATUSES = new Set([400, 403, 405, 413, 503]);
+/** Longest delay `setTimeout` supports. */
+const MAX_DELAY = 2 ** 31 - 1;
+
+/**
+ * The error for `connect_error` from the content of ERROR (PROTOCOL.md §4.3).
+ * @param {{ message?: unknown, data?: unknown, retryAfter?: unknown }} e
+ * @returns {Error & { data?: unknown, retryAfter?: number }} with `retryAfter` if it is temporary
+ */
+function refusedError(e) {
+  /** @type {Error & { data?: unknown, retryAfter?: number }} */
+  const err = new Error(typeof e?.message === 'string' ? e.message : 'connection refused');
+  if (e?.data !== undefined) err.data = e.data;
+  const after = e?.retryAfter;
+  if (typeof after === 'number' && after >= 0) err.retryAfter = Math.min(after, MAX_DELAY);
+  return err;
+}
 
 /** Generates a sid/token: 128 random bits, base64url (PROTOCOL.md §5.3). */
 function newId() {
@@ -260,12 +276,20 @@ export class Socket extends Emitter {
   #probeTimer = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
   #reconnectTimer = null;
+  /** `#reconnectTimer` waits for the `retryAfter` of a refusal. */
+  #reconnectRefused = false;
   /** @type {ReturnType<typeof setTimeout> | null} */
   #connectTimer = null;
   #attempts = 0;
   #wsFailures = 0;
   #frozen = false;
   #listening = false;
+
+  /** Number of WELCOMEs over a WebSocket, to notice one that came during an HTTP request. */
+  #wsWelcomes = 0;
+  /** Number of WELCOMEs over HTTP, and its value when the last HELLO was sent over a WebSocket. */
+  #httpWelcomes = 0;
+  #httpWelcomesAtHello = 0;
 
   // HTTP transport
   #httpInFlight = 0;
@@ -276,6 +300,10 @@ export class Socket extends Emitter {
   #flushQueued = false;
   /** @type {ReturnType<typeof setTimeout> | null} */
   #httpRetryTimer = null;
+  /** When it fires. */
+  #httpRetryAt = 0;
+  /** `#httpRetryTimer` waits for the `retryAfter` of a refusal. */
+  #httpRefused = false;
   #httpFailures = 0;
   /** The last response was truncated (`WELCOME.more`): the next poll fetches the rest. */
   #more = false;
@@ -446,6 +474,7 @@ export class Socket extends Emitter {
       const hello = this.#hello();
       hello.fragments = true;
       if (auth !== undefined) hello.auth = auth;
+      this.#httpWelcomesAtHello = this.#httpWelcomes;
       ws.send(JSON.stringify([T.HELLO, hello]));
     };
   }
@@ -547,7 +576,11 @@ export class Socket extends Emitter {
     this.#pollTimer = null;
   }
 
-  #scheduleReconnect(immediate) {
+  /**
+   * @param {boolean} immediate
+   * @param {number} [minDelay] ms, the `retryAfter` of a refusal
+   */
+  #scheduleReconnect(immediate, minDelay = 0) {
     this.#clearReconnect();
     if (!this.#active || this.#frozen) return;
     if (this.#exhausted()) {
@@ -557,11 +590,13 @@ export class Socket extends Emitter {
       return;
     }
     const n = this.#attempts++;
-    const delay = immediate ? 0 : this.#backoff(n);
+    // added, not the maximum: clients refused together must not come back together
+    const delay = Math.min(MAX_DELAY, minDelay + (immediate ? 0 : this.#backoff(n)));
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
       if (this.#active && !this.#ws) this.#open();
     }, delay);
+    this.#reconnectRefused = minDelay > 0;
   }
 
   /** Whether no more attempts to open the WebSocket are allowed. */
@@ -589,6 +624,7 @@ export class Socket extends Emitter {
   #clearReconnect() {
     if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = null;
+    this.#reconnectRefused = false;
   }
 
   // ---------------------------------------------------------------- WebSocket receiving
@@ -611,7 +647,7 @@ export class Socket extends Emitter {
     }
     if (!this.#welcomed) {
       if (msg[0] === T.WELCOME) this.#onWsWelcome(/** @type {Welcome} */ (msg[1]));
-      else if (msg[0] === T.ERROR) this.#onError(/** @type {any} */ (msg[1]));
+      else if (msg[0] === T.ERROR) this.#onWsRefused(refusedError(/** @type {any} */ (msg[1])));
       else this.#transportLost('parse error', false);
       return;
     }
@@ -653,6 +689,7 @@ export class Socket extends Emitter {
     if (this.#connectTimer) clearTimeout(this.#connectTimer);
     this.#connectTimer = null;
     this.#welcomed = true;
+    this.#wsWelcomes++;
     // retransmit everything unacknowledged, including what is still in flight over HTTP
     for (let i = this.#outHead; i < this.#out.length; i++) {
       const e = this.#out[i];
@@ -664,6 +701,9 @@ export class Socket extends Emitter {
     this.#stopPollTimer();
     this.#pollMode = false;
     this.#releasePoll(); // everything comes over the WebSocket now
+    // a delay of the HTTP transport (`retryAfter`) must not outlive the reason for it
+    this.#clearHttpRetry();
+    this.#httpFailures = 0;
     this.#more = false;
     this.#lastRecvAt = Date.now();
     const period = Math.max(10, Math.min(1000, (this.#pingInterval + this.#pingTimeout) >> 2));
@@ -734,10 +774,40 @@ export class Socket extends Emitter {
     return { restored };
   }
 
-  /** @param {{ message?: string, data?: unknown }} e */
-  #onError(e) {
-    const err = new Error(typeof e?.message === 'string' ? e.message : 'connection refused');
-    if (e?.data !== undefined) /** @type {any} */ (err).data = e.data;
+  /**
+   * ERROR over the WebSocket.
+   * @param {Error & { retryAfter?: number }} err
+   */
+  #onWsRefused(err) {
+    if (err.retryAfter === undefined) {
+      this.#onRefused(err);
+      return;
+    }
+    // Temporary: the session ids and the buffer are kept. WebSockets do work here, so this does not
+    // count as a failure that leads to long polling.
+    this.#stopPollTimer();
+    this.#dropTransport(WsCode.NORMAL);
+    if (!this.connected) this.#lifecycle('connect_error', err);
+    if (!this.#active || this.#ws) return;
+    // A session created over HTTP since our HELLO makes the refusal out of date.
+    const stale = this.#httpWelcomes !== this.#httpWelcomesAtHello;
+    this.#scheduleReconnect(false, stale ? 0 : err.retryAfter);
+  }
+
+  /** The server has accepted us over HTTP: an earlier `retryAfter` no longer applies (PROTOCOL.md §4.3). */
+  #endRefusal() {
+    if (this.#httpRefused) {
+      this.#clearHttpRetry();
+      this.#flushHttp(); // at once: the server may be holding later messages for these
+    }
+    if (this.#reconnectRefused) this.#open();
+  }
+
+  /**
+   * The server refused us for good.
+   * @param {Error} err
+   */
+  #onRefused(err) {
     const wasConnected = this.connected;
     this.#active = false;
     this.#listen(false);
@@ -1038,6 +1108,7 @@ export class Socket extends Emitter {
    */
   async #httpSend(entries, wait, isPoll) {
     const epoch = this.#epoch;
+    const wsWelcomes = this.#wsWelcomes;
     /** `sent` of the entries before this request. @type {boolean[] | null} */
     let wasSent = null;
     for (const e of entries) e.inFlight = true;
@@ -1062,6 +1133,7 @@ export class Socket extends Emitter {
     };
     abortAfter(wait + this.#opts.timeout);
     let ok = false;
+    let retryAfter = 0;
     try {
       // Also when resuming: if the session is gone, the server authenticates a new one with it.
       const auth = await this.#resolveAuth();
@@ -1090,13 +1162,36 @@ export class Socket extends Emitter {
       const bytes = await readBytes(res, () => abortAfter(this.#opts.timeout));
       const data = isBinary ? bytes : new TextDecoder().decode(bytes);
       if (epoch !== this.#epoch) return;
-      ok = this.#onHttpResponse(decodeBatch(data), entries);
+      const msgs = decodeBatch(data);
+      if (msgs[0]?.[0] === T.ERROR) {
+        notDelivered = true;
+        const err = refusedError(/** @type {any} */ (msgs[0][1]));
+        if (err.retryAfter !== undefined) {
+          // Another request or the WebSocket may have created the session since: then the refusal is
+          // out of date and only means that this batch has to be sent again.
+          if (hello.create && this.#established) throw err;
+          retryAfter = err.retryAfter;
+          // the server only refuses to create sessions, so the one we were polling is gone
+          if (this.#via === 'http') this.#httpDisconnected('session lost', retryAfter);
+          // without long polling, the attempt to open the WebSocket reports it
+          if (epoch === this.#epoch && this.#pollMode && !this.connected) this.#lifecycle('connect_error', err);
+          throw err;
+        }
+        this.#onRefused(err);
+        return;
+      }
+      ok = this.#onHttpResponse(msgs, entries);
     } catch (err) {
       ok = false;
       if (err?.name !== 'AbortError' && Date.now() - startedAt < HTTP_FAST_FAIL) notDelivered = true;
     } finally {
       clearTimeout(timer);
-      if (notDelivered && wasSent && epoch === this.#epoch) entries.forEach((e, i) => (e.sent = wasSent[i]));
+      // A WebSocket that opened during the request has sent all buffered messages, these included,
+      // so the outcome of the request says nothing about them or about the state of the server.
+      const superseded = wsWelcomes !== this.#wsWelcomes;
+      if (notDelivered && wasSent && !superseded && epoch === this.#epoch) {
+        entries.forEach((e, i) => (e.sent = wasSent[i]));
+      }
       this.#httpControllers.delete(ctrl);
       this.#httpInFlight--;
       if (entries.length > 0) this.#httpBatches--;
@@ -1113,9 +1208,12 @@ export class Socket extends Emitter {
           if (pending) this.#httpRetryAfter(HTTP_RESEND_DELAY);
           this.#kickHttp();
           this.#poll();
+        } else if (superseded) {
+          this.#kickHttp();
+          this.#poll();
         } else if (this.#active && !released) {
           if (fetchesMore) this.#more = true;
-          this.#onHttpFailure();
+          this.#onHttpFailure(retryAfter);
         }
       } else {
         // The session was replaced meanwhile, maybe by this very response: go on in the new one.
@@ -1134,14 +1232,12 @@ export class Socket extends Emitter {
   #onHttpResponse(msgs, entries) {
     const first = msgs[0];
     if (!first) return false;
-    if (first[0] === T.ERROR) {
-      this.#onError(/** @type {any} */ (first[1]));
-      return true;
-    }
     if (first[0] !== T.WELCOME) return false;
     const w = /** @type {Welcome} */ (first[1]);
     const r = this.#applyWelcome(w);
     if (!r) return false;
+    this.#httpWelcomes++;
+    this.#endRefusal(); // before the entries can be sent again
     for (const e of entries) e.inFlight = false;
     if (this.#pollMode && !this.#welcomed && this.#active) {
       const epoch = this.#epoch;
@@ -1155,7 +1251,8 @@ export class Socket extends Emitter {
     return true;
   }
 
-  #onHttpFailure() {
+  /** @param {number} minDelay ms before the next attempt */
+  #onHttpFailure(minDelay) {
     this.#httpFailures++;
     if (this.#via === 'http' && this.#httpFailures >= 2) {
       const epoch = this.#epoch;
@@ -1167,27 +1264,40 @@ export class Socket extends Emitter {
         !this.#poller && this.#exhausted()) this.#giveUp();
     if (!this.#active) return;
     const n = Math.min(this.#httpFailures, 5);
-    this.#httpRetryAfter(Math.min(5000, 250 * 2 ** n) * (1 - Math.random() * 0.5));
+    this.#httpRetryAfter(minDelay + Math.min(5000, 250 * 2 ** n) * (1 - Math.random() * 0.5), minDelay > 0);
   }
 
   /**
    * The connection by long polling is lost.
    * @param {string} reason
+   * @param {number} [minDelay] ms before the next attempt
    */
-  #httpDisconnected(reason) {
+  #httpDisconnected(reason, minDelay = 0) {
     this.#via = null;
     this.connected = false;
     if (!this.#ws && !this.#reconnectTimer) {
       // The WebSocket was given up because polling worked. As after the loss of a WebSocket, all
       // attempts are available again.
       this.#attempts = 0;
-      this.#scheduleReconnect(false);
+      this.#scheduleReconnect(false, minDelay);
     }
     this.#lifecycle('disconnect', reason);
   }
 
-  #httpRetryAfter(delay) {
-    if (this.#httpRetryTimer) return;
+  /**
+   * @param {number} delay ms
+   * @param {boolean} [refused] the server asked for the delay (`retryAfter`)
+   */
+  #httpRetryAfter(delay, refused = false) {
+    delay = Math.min(MAX_DELAY, delay);
+    const at = Date.now() + delay;
+    if (this.#httpRetryTimer) {
+      // only a refusal extends a delay that is already running
+      if (!refused || at <= this.#httpRetryAt) return;
+      this.#clearHttpRetry();
+    }
+    this.#httpRetryAt = at;
+    this.#httpRefused = refused;
     this.#httpRetryTimer = setTimeout(() => {
       this.#clearHttpRetry();
       this.#kickHttp();
@@ -1198,6 +1308,7 @@ export class Socket extends Emitter {
   #clearHttpRetry() {
     if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
     this.#httpRetryTimer = null;
+    this.#httpRefused = false;
   }
 
   #retryHttpNow() {

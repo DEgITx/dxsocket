@@ -39,7 +39,7 @@ const s2 = io({ path: '/rt', http: false });
 s.on('connect', () => {
   if (!s.recovered) console.log('state lost:', s.lostReason ?? 'first connect');
 });
-s.on('connect_error', (err) => console.log(err.message, err.data));
+s.on('connect_error', (err) => console.log(err.message, err.data, err.retryAfter));
 s.on('disconnect', (reason) => console.log(reason));
 s.handle('client.version', () => 3);
 s.timeout(5000).request<{ page: number }>('posts.list', 1)

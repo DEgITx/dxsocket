@@ -216,7 +216,22 @@ const socket = io('/admin', { auth: { token } }); // client: the URL path is the
 
 Each namespace a client connects to is a separate session with its own WebSocket. Middlewares
 run once per session (not on resume); a refusal reaches the client as `connect_error` with
-`err.message` and `err.data`, and the client does not retry.
+`err.message` and `err.data`, and the client does not retry. If the reason is temporary, say so with
+`retryAfter` (ms), and the client keeps trying without losing what it has buffered:
+
+```js
+io.use(async (socket, next) => {
+  try {
+    socket.data.user = await findUser(socket.handshake.auth?.token);
+    next();
+  } catch (err) { // the database is down, not a bad token
+    next(Object.assign(new Error('try again later'), { retryAfter: 1000 }));
+  }
+});
+```
+
+The usual backoff is added to `retryAfter`, so that clients refused together do not all come back at the same
+moment.
 
 ### Transports and mobile
 

@@ -2,7 +2,7 @@
 
 import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { io } from '../src/client/index.js';
+import { io, SessionLostError } from '../src/client/index.js';
 import { sleep, startServer } from './helpers/raw-client.js';
 
 let env;
@@ -467,8 +467,75 @@ describe('answers without a WebSocket', { timeout: 10000 }, () => {
   });
 });
 
+describe('temporary refusal', { timeout: 10000 }, () => {
+  for (const [name, opts] of [['WebSocket', {}], ['WebSocket only', { http: false }], ['HTTP', { WebSocket: BlockedWebSocket, pollAfter: 1 }]]) {
+    test(`${name}: the client keeps trying and nothing is lost or repeated`, async () => {
+      env = await startServer({ ackDelay: 10 });
+      let down = true;
+      let tries = 0;
+      env.io.use((socket, next) => {
+        tries++;
+        next(down ? Object.assign(new Error('db is down'), { retryAfter: 100, data: { a: 1 } }) : undefined);
+      });
+      const got = [];
+      env.io.on('connection', (socket) => socket.on('n', (n) => got.push(n)));
+      env.io.handle('echo', (socket, x) => x);
+      const dropped = [];
+      const s = client({ ...opts, onDrop: (l) => dropped.push(...l) });
+      const errors = [];
+      s.on('connect_error', (e) => errors.push([e.message, e.retryAfter, e.data, s.active]));
+      s.emit('n', 1);
+      const r = s.request('echo', 'x');
+      const t0 = Date.now();
+      const refused = () => errors.find((e) => e[0] === 'db is down');
+      await waitFor(() => tries >= 3 && refused());
+      // both transports try, neither of them more often than every retryAfter
+      assert.ok(tries <= 2 * ((Date.now() - t0) / 100 + 1) + 1, `${tries} tries`);
+      assert.equal(s.active, true);
+      assert.equal(s.connected, false);
+      assert.deepEqual(refused(), ['db is down', 100, { a: 1 }, true]);
+      s.emit('n', 2);
+      down = false;
+      await waitFor(() => s.connected);
+      assert.equal(await r, 'x');
+      await waitFor(() => got.length === 2);
+      await sleep(50);
+      assert.deepEqual(got, [1, 2]);
+      assert.deepEqual(dropped, []);
+      assert.equal(env.io.sockets.sockets.size, 1);
+    });
+  }
+
+  test('while creating a new session after a loss', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let down = false;
+    env.io.use((socket, next) => next(down ? Object.assign(new Error('busy'), { retryAfter: 0 }) : undefined));
+    const got = [];
+    env.io.on('connection', (socket) => socket.on('n', (n) => got.push(n)));
+    const s = client();
+    await waitFor(() => s.connected);
+    down = true;
+    for (const x of [...env.io.sockets.sockets.values()]) {
+      const { ws } = x._session;
+      x._session.terminate(null, 'session timeout', 'expired');
+      ws.terminate();
+    }
+    await waitFor(() => !s.connected);
+    s.emit('n', 1); // only ever refused, so not transmitted
+    await sleep(150);
+    assert.equal(s.active, true);
+    down = false;
+    await waitFor(() => s.connected && got.length === 1);
+    assert.equal(s.recovered, false);
+    assert.equal(s.lostReason, 'expired');
+    await sleep(50);
+    assert.deepEqual(got, [1]);
+  });
+});
+
 describe('refusals, polls and giving up', { timeout: 15000 }, () => {
   const Stuck = slowWebSocket(new Promise(() => {}));
+  const busy = (retryAfter) => Object.assign(new Error('busy'), { retryAfter });
   const realFetch = globalThis.fetch;
   afterEach(() => { globalThis.fetch = realFetch; });
 
@@ -489,6 +556,86 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
   };
   const serverSockets = () => [...env.io.sockets.sockets.values()];
   const cut = () => { for (const x of serverSockets()) x._session.ws?.terminate(); };
+  const expire = () => {
+    for (const x of serverSockets()) {
+      const { ws } = x._session;
+      x._session.terminate(null, 'session timeout', 'expired');
+      ws?.terminate();
+    }
+  };
+
+  test('a late refusal over HTTP does not make a message sent over the WebSocket "not transmitted"', async () => {
+    env = await startServer({ ackDelay: 100000 }); // nothing is acknowledged
+    let hellos = 0;
+    env.io.use((socket, next) => next(hellos++ === 0 ? busy(6000) : undefined));
+    let runs = 0;
+    env.io.handle('pay', () => { runs++; return new Promise(() => {}); });
+    let responses = 0;
+    globalThis.fetch = async (...a) => { // the response is slower than the WebSocket
+      const res = await realFetch(...a);
+      await sleep(200);
+      responses++;
+      return res;
+    };
+    const s = client({ WebSocket: switchable({}, 60) });
+    const lost = assert.rejects(s.request('pay'), SessionLostError);
+    await waitFor(() => s.connected && runs === 1 && responses === 1);
+    await sleep(20);
+    assert.equal(s.bufferedCount, 1);
+    expire();
+    await lost;
+    await waitFor(() => s.connected && !s.recovered);
+    await sleep(100);
+    assert.equal(runs, 1);
+  });
+
+  for (const late of [false, true]) {
+    test(`retryAfter over HTTP ends when the WebSocket connects (${late ? 'late' : 'early'} refusal)`, async () => {
+      env = await startServer({ ackDelay: 10 });
+      let hellos = 0;
+      env.io.use((socket, next) => next(hellos++ === 0 ? busy(60000) : undefined));
+      env.io.handle('q', () => 1);
+      let responses = 0;
+      globalThis.fetch = async (...a) => {
+        const res = await realFetch(...a);
+        if (late) await sleep(150);
+        responses++;
+        return res;
+      };
+      const net = {};
+      const s = client({ WebSocket: switchable(net, 60) });
+      s.emit('x');
+      await waitFor(() => s.connected && responses === 1);
+      await sleep(20);
+      net.stuck = true;
+      cut();
+      await waitFor(() => !s.connected);
+      const t0 = Date.now();
+      assert.equal(await s.timeout(3000).request('q'), 1);
+      assert.ok(Date.now() - t0 < 1000);
+    });
+  }
+
+  test('long polling: a session lost to a temporary refusal is reported at once', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let down = false;
+    env.io.use((socket, next) => next(down ? busy(700) : undefined));
+    const s = client({ WebSocket: Stuck, pollTimeout: 20 });
+    await waitFor(() => s.connected);
+    const log = [];
+    for (const e of ['connect', 'disconnect', 'connect_error']) s.on(e, (x) => log.push(`${e} ${x?.message ?? x ?? s.recovered}`));
+    down = true;
+    expire();
+    await waitFor(() => log.length === 2, 500);
+    assert.deepEqual(log, ['disconnect session lost', 'connect_error busy']);
+    assert.equal(s.connected, false);
+    assert.equal(s.transport, null);
+    assert.equal(s.active, true);
+    down = false;
+    await waitFor(() => s.connected);
+    assert.deepEqual(log.slice(2), ['connect false']);
+    assert.equal(s.lostReason, 'expired');
+  });
 
   test('reconnection: false: gives up when neither transport works', async () => {
     globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
@@ -567,6 +714,95 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
     assert.equal(await s.request('fast'), 1);
     assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
   });
+
+  test('retryAfter of one batch ends when another one is accepted', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let hellos = 0;
+    env.io.use(async (socket, next) => {
+      const first = hellos++ === 0;
+      await sleep(50); // both batches are on the server
+      next(first ? busy(60000) : undefined);
+    });
+    const got = [];
+    env.io.on('connection', (socket) => socket.on('n', (n) => got.push(n)));
+    const s = client({ WebSocket: Stuck, pollTimeout: 200 });
+    s.emit('n', 1);
+    await sleep(10);
+    s.emit('n', 2);
+    await waitFor(() => s.connected && got.length === 2, 1500);
+    assert.deepEqual(got, [1, 2]);
+    assert.equal(hellos, 2);
+  });
+
+  test('retryAfter replaces a shorter delay that is already running', async () => {
+    env = await startServer();
+    const at = [];
+    let refusedAt = 0;
+    globalThis.fetch = async () => {
+      at.push(Date.now());
+      const n = at.length;
+      await sleep(n === 1 ? 20 : 60);
+      if (n === 1) return new Response('', { status: 500 });
+      refusedAt ||= Date.now();
+      return new Response('[[10,{"message":"busy","retryAfter":800}]]');
+    };
+    const s = client({ WebSocket: Stuck, pollTimeout: Infinity });
+    s.emit('a');
+    await sleep(5);
+    s.emit('b');
+    await waitFor(() => at.length === 3);
+    assert.ok(at[2] - refusedAt >= 790, `tried again after ${at[2] - refusedAt} ms`);
+  });
+
+  for (const [name, opts] of [
+    ['WebSocket', { http: false, reconnectionDelay: 200, reconnectionDelayMax: 200 }],
+    ['HTTP', { WebSocket: Stuck, pollTimeout: Infinity }],
+  ]) {
+    test(`clients refused together do not come back together: ${name}`, async () => {
+      env = await startServer();
+      const N = 25;
+      const tries = Array.from({ length: N }, () => []);
+      env.io.use((socket, next) => {
+        const l = tries[socket.handshake.auth.n];
+        l.push(Date.now());
+        next(l.length === 1 ? busy(600) : undefined); // longer than the backoff
+      });
+      for (let n = 0; n < N; n++) client({ ...opts, auth: { n } }).emit('x');
+      await waitFor(() => tries.every((l) => l.length === 2));
+      const delays = tries.map(([a, b]) => b - a).sort((a, b) => a - b);
+      assert.ok(delays[0] >= 595, `${delays[0]} ms`);
+      assert.ok(delays[N - 1] - delays[0] > 50, `all within ${delays[N - 1] - delays[0]} ms`);
+    });
+  }
+
+  for (const late of [false, true]) {
+    test(`retryAfter over the WebSocket ends when HTTP is accepted (${late ? 'late' : 'early'} refusal)`, async () => {
+      env = await startServer({ ackDelay: 10 });
+      let hellos = 0;
+      env.io.use((socket, next) => next(hellos++ === 0 ? busy(60000) : undefined));
+      env.io.handle('q', () => 1);
+      let first = true;
+      class LateMessage extends WebSocket {
+        set onmessage(fn) {
+          const delay = late && first && fn ? 150 : 0;
+          first = false;
+          super.onmessage = delay ? (e) => setTimeout(() => this.readyState && fn(e), delay) : fn;
+        }
+        // the close that follows ERROR must not overtake it
+        set onclose(fn) {
+          super.onclose = late && fn ? (e) => setTimeout(() => fn(e), 200) : fn;
+        }
+      }
+      const s = client({ WebSocket: LateMessage });
+      let refused = false;
+      s.on('connect_error', (e) => (refused ||= e.message === 'busy'));
+      await waitFor(() => (late ? hellos === 1 : refused));
+      assert.equal(await s.request('q'), 1);
+      assert.equal(refused, !late);
+      await waitFor(() => refused && s.transport === 'websocket', 1500);
+      assert.equal(hellos, 2);
+    });
+  }
 
   test('a session closed by the server during long polling makes the attempts available again', async () => {
     env = await startServer({ ackDelay: 10 });

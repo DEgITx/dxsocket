@@ -280,10 +280,29 @@ The server refuses the client (e.g. authentication middleware failed). Over WebS
 closes the transport with code `4403` after sending it.
 
 ```json
-[10, {"message": "not authorized", "data": {"retryAfter": 30}}]
+[10, {"message": "not authorized", "data": {"code": 401}}]
+[10, {"message": "database is not available", "retryAfter": 1000}]
 ```
 
-The client MUST NOT reconnect automatically after `ERROR`; the application decides.
+| Field | Meaning |
+|---|---|
+| `message` | Human-readable text. |
+| `data` | Arbitrary JSON, application-defined. Optional. |
+| `retryAfter` | Optional number ≥ 0, ms. Present: the refusal is **temporary**. |
+
+- Without `retryAfter` the refusal is final: the client MUST NOT reconnect automatically, the
+  application decides.
+- With `retryAfter` the client keeps its session ids and its outbound buffer and SHOULD try again by
+  itself, after `retryAfter` ms **plus** the usual backoff (§8.1). It MUST NOT try earlier over the same
+  transport, also when a shorter delay was already running. The random part of the backoff matters: clients
+  refused together (a database is down) must not come back together.
+- An `ERROR` answering an HTTP batch means that no message of the batch was processed: they do not
+  count as transmitted (§8.3), unless they were sent over a WebSocket meanwhile.
+- An `ERROR` answering a `HELLO` without `create` also means that the session no longer exists. A client
+  that is connected by long polling MUST report the disconnection at once, not after `retryAfter`.
+- Transports are refused one by one, so another one may have been accepted meanwhile. Once a client
+  has a `WELCOME` over any transport, a `retryAfter` received before it, or for a `HELLO` sent before it, no
+  longer applies: a delay already running for either transport ends.
 
 ### 4.4 EVENT (2)
 
@@ -494,7 +513,8 @@ messages across transports.
   `max(16 MiB, 4 · maxPayload)`, so that several large messages in a row fit). When exceeded the
   session can no longer guarantee delivery and is
   terminated: `CLOSE` code 3 if a WebSocket is attached, otherwise the session is dropped and the
-  next resume gets `reason: "overflow"`.
+  next resume gets `reason: "overflow"`. If it happens while the session is still being created
+  (middlewares), the client is refused with a temporary `ERROR` (§4.3).
 - **Client**: when its outbound buffer is full (defaults: 10 000 messages, 64 MiB), new emits fail
   locally with an error; the session is not affected.
 
@@ -553,8 +573,10 @@ The server state of the old session (rooms, data, unacknowledged messages) is go
    SHOULD let the application inspect them or opt into resending them (at-least-once).
    A message counts as transmitted once it was sent over a WebSocket after `WELCOME` or carried by
    an HTTP request — except when that request was rejected with one of the statuses that precede
-   processing (§3.3), or failed at the network level so quickly that it most likely never reached
-   the server (implementation-defined threshold, recommended 1 s).
+   processing (§3.3) or with `ERROR` (§4.3), or failed at the network level so quickly that it most
+   likely never reached the server (implementation-defined threshold, recommended 1 s). The exception is
+   about that HTTP request only: a message that was also sent over a WebSocket while the request was in
+   flight stays transmitted.
 4. Reports the new session to the application (`connect` with `recovered = false`) so it can
    re-synchronise its state (e.g. log in again, re-join rooms). This includes a loss discovered
    while the client was connected (long polling): it is reported as a disconnection followed by a

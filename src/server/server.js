@@ -80,6 +80,26 @@ function safeEqual(a, b) {
 }
 
 /**
+ * Content of ERROR (PROTOCOL.md §4.3).
+ * @typedef {object} Refusal
+ * @property {string} message
+ * @property {unknown} [data]
+ * @property {number} [retryAfter] ms; present when the refusal is temporary
+ */
+
+/**
+ * @param {any} err given to `next()` by a middleware
+ * @returns {Refusal}
+ */
+function refusal(err) {
+  /** @type {Refusal} */
+  const r = { message: err?.message ?? String(err) };
+  if (err?.data !== undefined) r.data = err.data;
+  if (Number.isFinite(err?.retryAfter) && err.retryAfter >= 0) r.retryAfter = err.retryAfter;
+  return r;
+}
+
+/**
  * State of one WebSocket before and after the handshake.
  * @typedef {object} WsTransport
  * @property {WebSocketConnection} ws
@@ -433,13 +453,13 @@ export class Server {
     try {
       h = parseHello(raw);
     } catch (err) {
-      this.#refuse(t, err.message);
+      this.#refuse(t, { message: err.message });
       return;
     }
     const r = await this._establish(h, t.req, () => t.phase === 'pending');
     if (!r) return;
     if ('refused' in r) {
-      this.#refuse(t, r.refused.message, r.refused.data);
+      this.#refuse(t, r.refused);
       return;
     }
     const { session, resumed, reason, isNew } = r;
@@ -459,7 +479,7 @@ export class Server {
    * @param {() => boolean} alive whether the transport is still there
    * @param {boolean} [mayCreate] false: a failed resume (no `create`) returns `{ gone: true }`
    *   instead of creating a new session (closing HTTP batches)
-   * @returns {Promise<null | { refused: { message: string, data?: unknown } } | { gone: true } |
+   * @returns {Promise<null | { refused: Refusal } | { gone: true } |
    *   { session: Session, resumed: boolean, reason?: string, isNew: boolean }>}
    */
   async _establish(h, req, alive, mayCreate = true) {
@@ -504,10 +524,12 @@ export class Server {
       try {
         await nsp._runMiddlewares(socket);
       } catch (err) {
-        return { refused: { message: err?.message ?? String(err), data: err?.data } };
+        return { refused: refusal(err) };
       }
       if (session.closed) {
-        return { refused: { message: 'disconnected' } };
+        const [code, why] = session.closeInfo ?? [CloseCode.NORMAL, ''];
+        // by a middleware, or by us (its buffer overflowed meanwhile), which is worth another try
+        return { refused: code === CloseCode.NORMAL ? { message: 'disconnected' } : { message: why, retryAfter: 0 } };
       }
       if (!alive() || this.#closed) return null;
       this.#sessions.set(sid, session);
@@ -537,13 +559,10 @@ export class Server {
   /**
    * Sends ERROR and closes the transport.
    * @param {WsTransport} t
-   * @param {string} message
-   * @param {unknown} [data]
+   * @param {Refusal} refused
    */
-  #refuse(t, message, data) {
-    const error = { message };
-    if (data !== undefined) error.data = data;
-    const pkt = packControl([T.ERROR, error]);
+  #refuse(t, refused) {
+    const pkt = packControl([T.ERROR, refused]);
     t.ws.send(pkt.binary, pkt.parts, pkt.size);
     t.ws.close(WsCode.REFUSED, 'refused');
   }

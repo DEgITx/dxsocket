@@ -44,7 +44,7 @@ export class Namespace extends Emitter {
   /**
    * Adds a connection middleware. It runs once per session, before "connection".
    * Calling `next(err)` refuses the client: it receives `connect_error` with `err.message` and
-   * `err.data`.
+   * `err.data`, and tries again by itself only if there is `err.retryAfter` (ms).
    * @param {Middleware} fn
    * @returns {this}
    */

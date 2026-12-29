@@ -586,6 +586,24 @@ describe('sessions that were never created', () => {
   });
 });
 
+describe('overflow while a middleware is running', () => {
+  test('is a temporary refusal', async () => {
+    await setup({ maxBufferedMessages: 5 });
+    let release;
+    env.io.use((socket, next) => {
+      socket.join('news');
+      release = next;
+    });
+    const { c } = await client(null);
+    c.send([T.HELLO, {}]);
+    await waitFor(() => release);
+    for (let i = 0; i < 6; i++) env.io.to('news').emit('n', i);
+    release();
+    assert.deepEqual(await c.next(), [T.ERROR, { message: 'buffer overflow', retryAfter: 0 }]);
+    assert.equal(env.io.sockets.rooms.size, 0);
+  });
+});
+
 describe('default limits', () => {
   test('several replies near maxPayload fit in the outbound buffer', async () => {
     await setup({ maxPayload: 6 * 1024 * 1024 });

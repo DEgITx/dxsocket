@@ -186,3 +186,67 @@ for (const pollTimeout of [Infinity, 20]) test(`chaos: slow requests while the W
     await env.close();
   }
 });
+
+test('chaos: temporary refusals, session losses and late HTTP responses: nothing runs twice', { timeout: 60000 }, async () => {
+  const env = await startServer({ ackDelay: 30 });
+  const proxy = await startProxy(env.port);
+  env.io.use((socket, next) => next(Math.random() < 0.4
+    ? Object.assign(new Error('busy'), { retryAfter: Math.random() * 100 }) : undefined));
+  const calls = new Map();
+  const order = [];
+  env.io.handle('r', async (socket, n) => {
+    calls.set(n, (calls.get(n) ?? 0) + 1);
+    order.push(n);
+    await sleep(Math.random() * 30);
+    return n;
+  });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (...a) => {
+    const res = await realFetch(...a);
+    await sleep(Math.random() * 120);
+    return res;
+  };
+  const s = io(`http://127.0.0.1:${proxy.port}`, { reconnectionDelay: 10, reconnectionDelayMax: 40, pollAfter: 2 });
+  let on = true;
+  let losses = 0;
+  const chaos = (async () => {
+    while (on) {
+      await sleep(60 + Math.random() * 120);
+      if (Math.random() < 0.6) {
+        proxy.kill();
+        continue;
+      }
+      for (const x of [...env.io.sockets.sockets.values()]) {
+        const { ws } = x._session;
+        x._session.terminate(null, 'session timeout', 'expired');
+        ws?.terminate();
+        losses++;
+      }
+    }
+  })();
+  try {
+    const N = 600;
+    const results = [];
+    for (let n = 0; n < N; n++) {
+      results.push(s.request('r', n).then((v) => assert.equal(v, n), (err) => {
+        assert.equal(err.name, 'SessionLostError');
+        return 'lost';
+      }));
+      if (n % 3 === 0) await sleep(20);
+    }
+    on = false;
+    await chaos;
+    const lost = (await Promise.all(results)).filter((r) => r === 'lost').length;
+    assert.ok([...calls.values()].every((c) => c === 1), 'executed at most once');
+    assert.ok(order.every((n, i) => i === 0 || n > order[i - 1]), 'in order');
+    assert.ok(calls.size >= N - lost, 'every answer comes from a call');
+    assert.ok(losses > 3, `${losses} losses`);
+  } finally {
+    on = false;
+    globalThis.fetch = realFetch;
+    await chaos;
+    s.disconnect();
+    await proxy.close();
+    await env.close();
+  }
+});

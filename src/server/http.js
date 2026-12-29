@@ -79,9 +79,7 @@ export async function handleHttp(server, req, res) {
     return;
   }
   if ('refused' in r) {
-    const error = { message: r.refused.message };
-    if (r.refused.data !== undefined) error.data = r.refused.data;
-    sendBatch(res, [packControl([T.ERROR, error])]);
+    sendBatch(res, [packControl([T.ERROR, r.refused])]);
     return;
   }
 
