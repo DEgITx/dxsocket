@@ -324,3 +324,45 @@ describe('failed resume', () => {
     }
   });
 });
+
+describe('messages held for a gap', () => {
+  test('are limited in bytes, the rest is dropped and can be sent again', async () => {
+    await setup({ maxPayload: 1000 });
+    const got = [];
+    env.io.on('connection', (s) => s.on('e', (n) => got.push(n)));
+    const { sid, token } = ids();
+    await post([[T.HELLO, { sid, token, create: true, ack: 0 }]]);
+    const send = async (...seqs) => {
+      const r = await post([[T.HELLO, { sid, token, ack: 0 }],
+        ...seqs.map((n) => [T.EVENT, n, 'e', n, 'x'.repeat(60000 / seqs.length)])]);
+      return r.msgs[0][1].ack;
+    };
+    for (let round = 0; round < 2; round++) { // twice: the space is given back
+      const first = round * 6 + 1;
+      for (let n = first + 1; n < first + 6; n++) assert.equal(await send(n), first - 1);
+      assert.equal(await send(first + 1), first - 1); // a duplicate takes no space
+      assert.equal(await send(first), first + 3); // three bodies were held
+      assert.equal(await send(first + 4, first + 5), first + 5);
+    }
+    assert.deepEqual(got, Array.from({ length: 12 }, (_, i) => i + 1));
+  });
+});
+
+describe('messages dropped beyond the window', () => {
+  test('the response does not wait for requests that were dropped', async () => {
+    await setup({ maxPayload: 1000 });
+    env.io.handle('r', (socket, n) => n);
+    const { sid, token } = ids();
+    await post([[T.HELLO, { sid, token, create: true, ack: 0 }]]);
+    const send = (n) => post([[T.HELLO, { sid, token, ack: 0, wait: 5000 }], [T.REQUEST, n, 'r', n, 'x'.repeat(60000)]]);
+    const held = [2, 3, 4].map(send);
+    await sleep(100);
+    const t0 = Date.now();
+    const r = await send(5);
+    assert.ok(Date.now() - t0 < 1000);
+    assert.equal(r.msgs[0][1].ack, 0);
+    await send(1);
+    await Promise.all(held);
+    assert.equal((await send(5)).msgs[0][1].ack, 5);
+  });
+});

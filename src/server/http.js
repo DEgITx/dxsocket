@@ -94,16 +94,17 @@ export async function handleHttp(server, req, res) {
     // After a failed resume the batch's seqs belong to the lost session: the client
     // re-sequences and resends them (PROTOCOL.md §3.3).
     const usable = !reason;
+    const batch = { size: body.length, held: 0, dropped: false };
     for (let i = 1; usable && i < msgs.length && !session.closed; i++) {
       const m = msgs[i];
       if (m[0] === T.REQUEST) requests.push(/** @type {number} */ (m[1]));
-      session.receiveHttp(m);
+      session.receiveHttp(m, batch);
     }
 
     // The ack of a lost session says nothing about the new one, and the client has to learn about
-    // the loss at once.
+    // the loss at once. The same goes for dropped messages: it cannot resend them before the response.
     const ack = isNew ? 0 : h.ack;
-    const wait = reason ? 0 : Math.min(h.wait, opts.httpWaitMax);
+    const wait = reason || batch.dropped ? 0 : Math.min(h.wait, opts.httpWaitMax);
     await hold(session, ack, requests, wait, () => gone, res);
     if (gone) return;
 

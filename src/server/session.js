@@ -1,7 +1,9 @@
 // Server side of a session (PROTOCOL.md §5, §6): sequence numbers, the outbound buffer,
 // acknowledgements, retransmission, heartbeats and expiry, for both transports.
 
-import { CloseCode, FRAGMENT_SIZE, FailCode, LostReason, T, WsCode } from '../shared/constants.js';
+import {
+  CloseCode, FRAGMENT_SIZE, FailCode, HTTP_BODY_OVERHEAD, LostReason, T, WsCode,
+} from '../shared/constants.js';
 import { RemoteError, SessionLostError, TimeoutError } from '../shared/errors.js';
 import { fragment, pack, packControl, prepare } from './packet.js';
 
@@ -12,6 +14,13 @@ import { fragment, pack, packControl, prepare } from './packet.js';
  */
 
 /**
+ * @typedef {object} HttpBatch
+ * @property {number} size bytes of the request body
+ * @property {number} held how many of its messages are held for a gap
+ * @property {boolean} dropped some of its messages did not fit in the window
+ */
+
+/**
  * @typedef {object} Pending a request we sent to the client
  * @property {(err: Error | null, args?: unknown[]) => void} cb
  * @property {NodeJS.Timeout | null} timer
@@ -19,6 +28,8 @@ import { fragment, pack, packControl, prepare } from './packet.js';
 
 /** Out-of-order messages held from HTTP requests (PROTOCOL.md §3.3). */
 const MAX_HELD = 1000;
+/** Their request bodies held in memory, in bodies of the maximum size. */
+const MAX_HELD_BODIES = 3;
 /** Accepted client requests not answered yet that we keep track of (HTTP wait rule 1). */
 const MAX_UNANSWERED = 10000;
 
@@ -59,8 +70,10 @@ export class Session {
   inSeq = 0;
   /** Accepted messages not yet acknowledged to the client. */
   #unacked = 0;
-  /** @type {Map<number, unknown[]>} out-of-order messages received over HTTP */
+  /** @type {Map<number, { msg: unknown[], batch: HttpBatch }>} out-of-order messages received over HTTP */
   #held = new Map();
+  /** Size of the request bodies that the held messages came in. */
+  #heldBytes = 0;
   /** @type {Set<number>} accepted client requests without an answer yet */
   #unanswered = new Set();
 
@@ -406,16 +419,17 @@ export class Session {
    */
   receive(msg, ws) {
     if (this.ws !== ws || this.closed) return;
-    this.#receive(msg, false);
+    this.#receive(msg, null);
   }
 
   /**
    * Handles a message of an HTTP batch (after HELLO).
    * @param {unknown[]} msg validated message
+   * @param {HttpBatch} batch
    */
-  receiveHttp(msg) {
+  receiveHttp(msg, batch) {
     if (this.closed) return;
-    this.#receive(msg, true);
+    this.#receive(msg, batch);
   }
 
   /**
@@ -426,7 +440,11 @@ export class Session {
     this.#onAck(ack);
   }
 
-  #receive(msg, viaHttp) {
+  /**
+   * @param {unknown[]} msg
+   * @param {HttpBatch | null} batch null for the WebSocket
+   */
+  #receive(msg, batch) {
     const type = msg[0];
     switch (type) {
       case T.EVENT:
@@ -439,23 +457,17 @@ export class Session {
           return;
         }
         if (seq !== this.inSeq + 1) {
-          if (viaHttp) {
-            // Concurrent HTTP requests may arrive out of order; the client retransmits whatever
-            // is not acknowledged, so dropping beyond the window is safe.
-            if (this.#held.size < MAX_HELD) this.#held.set(seq, msg);
-          } else {
-            this.ws?.close(WsCode.SEQ_GAP, 'sequence gap');
-          }
+          if (batch) this.#hold(seq, msg, batch);
+          else this.ws?.close(WsCode.SEQ_GAP, 'sequence gap');
           return;
         }
         this.#accept(msg);
         while (!this.closed && this.#held.size > 0) {
-          const next = this.#held.get(this.inSeq + 1);
+          const next = this.#unhold(this.inSeq + 1);
           if (!next) break;
-          this.#held.delete(this.inSeq + 1);
           this.#accept(next);
         }
-        for (const s of this.#held.keys()) if (s <= this.inSeq) this.#held.delete(s);
+        for (const s of this.#held.keys()) if (s <= this.inSeq) this.#unhold(s);
         this.#notifyHttp();
         return;
       }
@@ -468,7 +480,7 @@ export class Session {
         return;
       case T.PING:
         this.#onAck(/** @type {number} */ (msg[1]));
-        if (!this.closed && !viaHttp) {
+        if (!this.closed && !batch) {
           this.#sendControl([T.PONG, this.inSeq]);
           this.#unacked = 0;
         }
@@ -484,6 +496,32 @@ export class Session {
       default:
         this.protocolError(`unexpected message type ${type}`);
     }
+  }
+
+  /**
+   * Keeps a message until the ones before it arrive: concurrent HTTP requests may come out of
+   * order. The client retransmits whatever is not acknowledged, so dropping it beyond the limits
+   * is safe. A body is counted whole while any of its messages is held: they may point into it.
+   */
+  #hold(seq, msg, batch) {
+    if (this.#held.has(seq)) return;
+    const max = MAX_HELD_BODIES * (this.server.opts.maxPayload + HTTP_BODY_OVERHEAD);
+    if (this.#held.size >= MAX_HELD || (batch.held === 0 && this.#heldBytes + batch.size > max)) {
+      batch.dropped = true;
+      return;
+    }
+    if (batch.held === 0) this.#heldBytes += batch.size;
+    batch.held++;
+    this.#held.set(seq, { msg, batch });
+  }
+
+  /** Removes and returns a held message. */
+  #unhold(seq) {
+    const entry = this.#held.get(seq);
+    if (!entry) return undefined;
+    this.#held.delete(seq);
+    if (--entry.batch.held === 0) this.#heldBytes -= entry.batch.size;
+    return entry.msg;
   }
 
   /** @param {unknown[]} msg the next reliable message in sequence */
@@ -644,6 +682,7 @@ export class Session {
     this.#outHead = 0;
     this.#outBytes = 0;
     this.#held.clear();
+    this.#heldBytes = 0;
     this.#unanswered.clear();
     const pending = [...this.#pending.values()];
     this.#pending.clear();

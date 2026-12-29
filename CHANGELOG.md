@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **Security:** out-of-order messages sent over HTTP were limited in number (1000) but not in size: one
+  client could make the server hold 1000 × `maxPayload`. They are now limited to three request bodies of
+  the maximum size, and a request with dropped messages is answered at once (PROTOCOL.md §3.3).
 - A socket that joined rooms in a middleware stayed in them when it was refused or its client left
   meanwhile: it was never released, and broadcasts filled its buffer.
 

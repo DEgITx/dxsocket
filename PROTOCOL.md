@@ -168,15 +168,19 @@ cap 30 000) is how long the server may hold the response. It responds as soon as
    (`REPLY` or `FAIL`);
 2. the batch contained no `REQUEST`, and there is at least one outbound reliable message with
    `seq > HELLO.ack` (with `wait = 0` this degenerates to "respond immediately");
-3. `wait` has elapsed.
+3. `wait` has elapsed;
+4. some messages of the batch were dropped because they did not fit in the window (see "Inbound
+   ordering"): the client cannot send them again before it has the response.
 
 The server SHOULD wait a few milliseconds after the condition becomes true to coalesce
 messages. So: a batch with requests and `wait > 0` is an ordinary request/response round trip
 (one RTT); a batch without requests and `wait > 0` is a **long poll**.
 
 **Inbound ordering.** Concurrent HTTP requests may arrive out of order. The server SHOULD hold
-reliable messages with `seq > expected` received over HTTP (bounded, implementation-defined
-window) and accept them once the gap is filled.
+reliable messages with `seq > expected` received over HTTP and accept them once the gap is filled.
+The window MUST be bounded both in messages and in bytes (recommended: 1000 messages, 3 request
+bodies of the maximum size); messages beyond it are dropped without an error, since they are not
+acknowledged and the client sends them again.
 
 **Client retransmission.** After a response, every reliable message carried by that request
 with `seq > WELCOME.ack` is considered not delivered and becomes eligible for retransmission.
