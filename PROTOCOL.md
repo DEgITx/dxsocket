@@ -303,6 +303,9 @@ closes the transport with code `4403` after sending it.
 - Transports are refused one by one, so another one may have been accepted meanwhile. Once a client
   has a `WELCOME` over any transport, a `retryAfter` received before it, or for a `HELLO` sent before it, no
   longer applies: a delay already running for either transport ends.
+- For the same reason a final refusal is out of date if a `WELCOME` for the same session arrived over the
+  other transport, or in another HTTP response, after the refused `HELLO` was sent: the client keeps the
+  session and tries that transport again.
 
 ### 4.4 EVENT (2)
 

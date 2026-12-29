@@ -779,19 +779,22 @@ export class Socket extends Emitter {
    * @param {Error & { retryAfter?: number }} err
    */
   #onWsRefused(err) {
-    if (err.retryAfter === undefined) {
+    // A session created over HTTP since our HELLO makes the refusal out of date, also a final one.
+    const stale = this.#httpWelcomes !== this.#httpWelcomesAtHello;
+    const final = err.retryAfter === undefined;
+    if (final && !stale) {
       this.#onRefused(err);
       return;
     }
-    // Temporary: the session ids and the buffer are kept. WebSockets do work here, so this does not
-    // count as a failure that leads to long polling.
+    // The session ids and the buffer are kept. WebSockets do work here, so this does not count as a
+    // failure that leads to long polling.
     this.#stopPollTimer();
     this.#dropTransport(WsCode.NORMAL);
-    if (!this.connected) this.#lifecycle('connect_error', err);
+    // the application would take an error without `retryAfter` for the end
+    if (!final && !this.connected) this.#lifecycle('connect_error', err);
     if (!this.#active || this.#ws) return;
-    // A session created over HTTP since our HELLO makes the refusal out of date.
-    const stale = this.#httpWelcomes !== this.#httpWelcomesAtHello;
     this.#scheduleReconnect(false, stale ? 0 : err.retryAfter);
+    if (final && !this.#active) this.#lifecycle('connect_error', err); // no attempts left: it is the end
   }
 
   /** The server has accepted us over HTTP: an earlier `retryAfter` no longer applies (PROTOCOL.md §4.3). */
@@ -1166,10 +1169,10 @@ export class Socket extends Emitter {
       if (msgs[0]?.[0] === T.ERROR) {
         notDelivered = true;
         const err = refusedError(/** @type {any} */ (msgs[0][1]));
+        // Another request or the WebSocket may have created the session since: then the refusal, also a
+        // final one, is out of date and only means that this batch has to be sent again.
+        if (hello.create && this.#established) throw err;
         if (err.retryAfter !== undefined) {
-          // Another request or the WebSocket may have created the session since: then the refusal is
-          // out of date and only means that this batch has to be sent again.
-          if (hello.create && this.#established) throw err;
           retryAfter = err.retryAfter;
           // the server only refuses to create sessions, so the one we were polling is gone
           if (this.#via === 'http') this.#httpDisconnected('session lost', retryAfter);

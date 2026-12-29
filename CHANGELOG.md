@@ -25,6 +25,7 @@
   meanwhile: it was never released, and broadcasts filled its buffer.
 - Several replies near `maxPayload` could end the session with `buffer overflow`. `maxBufferedBytes` is now
   max(16 MiB, 4 × `maxPayload`) by default.
+- A late final refusal over one transport closed the session that the other one had opened meanwhile.
 - HTTP transport: messages that did not fit in one response (`WELCOME.more`) were downloaded several times
   by parallel requests. One poll at a time fetches them now.
 - With `reconnection: false` or `reconnectionAttempts` used up, a client whose long polling did not work

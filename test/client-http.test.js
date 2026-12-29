@@ -734,6 +734,33 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
     assert.equal(hellos, 2);
   });
 
+  test('a late final refusal over HTTP does not end the session opened over the WebSocket', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let hellos = 0;
+    env.io.use((socket, next) => next(hellos++ === 0 ? new Error('no') : undefined));
+    const got = [];
+    env.io.on('connection', (socket) => socket.on('n', (n) => got.push(n)));
+    let responses = 0;
+    globalThis.fetch = async (...a) => {
+      const res = await realFetch(...a);
+      await sleep(200);
+      responses++;
+      return res;
+    };
+    const s = client({ WebSocket: switchable({}, 60) });
+    const log = [];
+    for (const e of ['connect', 'disconnect', 'connect_error']) s.on(e, () => log.push(e));
+    s.emit('n', 1);
+    await waitFor(() => s.connected && responses === 1);
+    await sleep(50);
+    s.emit('n', 2);
+    await waitFor(() => got.length === 2);
+    assert.deepEqual(got, [1, 2]);
+    assert.deepEqual(log, ['connect']);
+    assert.equal(s.transport, 'websocket');
+    assert.equal(hellos, 2);
+  });
+
   test('retryAfter replaces a shorter delay that is already running', async () => {
     env = await startServer();
     const at = [];
@@ -775,11 +802,11 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
     });
   }
 
-  for (const late of [false, true]) {
-    test(`retryAfter over the WebSocket ends when HTTP is accepted (${late ? 'late' : 'early'} refusal)`, async () => {
+  for (const [late, final] of [[false, false], [true, false], [true, true]]) {
+    test(`${final ? 'a final refusal' : 'retryAfter'} over the WebSocket ends when HTTP is accepted (${late ? 'late' : 'early'} refusal)`, async () => {
       env = await startServer({ ackDelay: 10 });
       let hellos = 0;
-      env.io.use((socket, next) => next(hellos++ === 0 ? busy(60000) : undefined));
+      env.io.use((socket, next) => next(hellos++ === 0 ? busy(final ? undefined : 60000) : undefined));
       env.io.handle('q', () => 1);
       let first = true;
       class LateMessage extends WebSocket {
@@ -799,7 +826,8 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
       await waitFor(() => (late ? hellos === 1 : refused));
       assert.equal(await s.request('q'), 1);
       assert.equal(refused, !late);
-      await waitFor(() => refused && s.transport === 'websocket', 1500);
+      await waitFor(() => s.transport === 'websocket', 1500);
+      assert.equal(refused, !final); // the application would take it for the end
       assert.equal(hellos, 2);
     });
   }
