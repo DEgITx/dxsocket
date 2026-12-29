@@ -232,7 +232,7 @@ describe('client over HTTP', { timeout: 10000 }, () => {
     s.emit('big', big); // the next batch: one more near-limit message
     await waitFor(() => got.length === 3);
     assert.deepEqual(got, [['big', big.length], ['small', 1], ['big', big.length]]);
-    assert.equal(s.bufferedCount, 0);
+    await waitFor(() => s.bufferedCount === 0); // the response with the ack comes a bit later
   });
 });
 
