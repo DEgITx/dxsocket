@@ -277,6 +277,8 @@ export class Socket extends Emitter {
   /** @type {ReturnType<typeof setTimeout> | null} */
   #httpRetryTimer = null;
   #httpFailures = 0;
+  /** The last response was truncated (`WELCOME.more`): the next poll fetches the rest. */
+  #more = false;
   #pollMode = false;
   /** Switches to long polling when the WebSocket does not open in time. @type {ReturnType<typeof setTimeout> | null} */
   #pollTimer = null;
@@ -648,6 +650,7 @@ export class Socket extends Emitter {
     this.#stopPollTimer();
     this.#pollMode = false;
     this.#releasePoll(); // everything comes over the WebSocket now
+    this.#more = false;
     this.#lastRecvAt = Date.now();
     const period = Math.max(10, Math.min(1000, (this.#pingInterval + this.#pingTimeout) >> 2));
     this.#liveTimer = setInterval(() => {
@@ -994,12 +997,16 @@ export class Socket extends Emitter {
     ctrl?.abort();
   }
 
-  /** Keeps one long poll in flight in fallback mode and while an answer is awaited. */
+  /**
+   * Keeps one poll in flight in fallback mode, while an answer is awaited and while there is more to
+   * fetch. Only one: parallel polls would download the same messages.
+   */
   #poll() {
     if (this.#poller || this.#httpRetryTimer || !this.#httpUsable()) return;
     if (!this.#pollMode) {
       // not `httpWait`: it may be 0, and then the polls would follow each other without a pause
       if (this.#awaitsAnswer()) this.#httpSend([], this.#pingInterval, true);
+      else if (this.#more) this.#httpSend([], 0, true);
       return;
     }
     // Until a response has told us we are connected, ask for an immediate answer: a long poll
@@ -1024,7 +1031,11 @@ export class Socket extends Emitter {
     if (entries.length > 0) this.#httpBatches++;
     const ctrl = new AbortController();
     this.#httpControllers.add(ctrl);
-    if (isPoll) this.#poller = ctrl;
+    const fetchesMore = isPoll && this.#more;
+    if (isPoll) {
+      this.#poller = ctrl;
+      this.#more = false;
+    }
     // Limits the time without progress, not the whole transfer (PROTOCOL.md §3.3 "Timeouts").
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
@@ -1078,6 +1089,7 @@ export class Socket extends Emitter {
         for (const e of entries) e.inFlight = false;
         if (ok) {
           this.#httpFailures = 0;
+          if (this.#more) this.#poll(); // not delayed by the resending below
           // what the response did not acknowledge is resent a bit later (server may be holding
           // it until a gap fills, or it waits for the WebSocket)
           const pending = entries.some((e) => this.#isBuffered(e));
@@ -1085,6 +1097,7 @@ export class Socket extends Emitter {
           this.#kickHttp();
           this.#poll();
         } else if (this.#active && !released) {
+          if (fetchesMore) this.#more = true;
           this.#onHttpFailure();
         }
       } else {
@@ -1121,7 +1134,7 @@ export class Socket extends Emitter {
     for (let i = 1; i < msgs.length; i++) {
       if (!this.#onSessionMessage(msgs[i], true)) return true;
     }
-    if (w.more) this.#httpSend([], 0, false);
+    if (w.more && !this.#welcomed) this.#more = true;
     return true;
   }
 
@@ -1158,6 +1171,7 @@ export class Socket extends Emitter {
     this.#httpControllers.clear();
     if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
     this.#httpRetryTimer = null;
+    this.#more = false;
     this.#stopPollTimer();
     this.#pollMode = false;
     this.#poller = null;
@@ -1274,6 +1288,7 @@ export class Socket extends Emitter {
   #resetSession() {
     this.#epoch++;
     this.#poller = null; // a poll of the old session is of no use
+    this.#more = false;
     const keep = [];
     const dropped = [];
     for (let i = this.#outHead; i < this.#out.length; i++) {

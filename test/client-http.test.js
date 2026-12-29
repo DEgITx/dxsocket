@@ -469,6 +469,8 @@ describe('answers without a WebSocket', { timeout: 10000 }, () => {
 
 describe('refusals, polls and giving up', { timeout: 15000 }, () => {
   const Stuck = slowWebSocket(new Promise(() => {}));
+  const realFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = realFetch; });
 
   /** A real WebSocket whose HELLO is delayed, or a stuck one while `net.stuck`. */
   const switchable = (net, helloDelay = 0) => class {
@@ -520,4 +522,35 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
     assert.equal(await s.request('fast'), 1);
     assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
   });
+
+  for (const mode of ['answers', 'events before long polling', 'long polling']) {
+    test(`messages that do not fit in one response are downloaded once: ${mode}`, async () => {
+      env = await startServer({ ackDelay: 10, maxPayload: 100000 });
+      const N = 20;
+      const big = 'x'.repeat(90000);
+      env.io.handle('big', async (socket, n) => { await sleep(n * 2); return big + n; });
+      env.io.on('connection', (socket) => socket.on('go', () => {
+        for (let n = 0; n < N; n++) socket.emit('big', big + n);
+      }));
+      let bytes = 0;
+      globalThis.fetch = async (...a) => {
+        const res = await realFetch(...a);
+        bytes += Number(res.headers.get('content-length'));
+        return res;
+      };
+      const s = client(mode === 'long polling'
+        ? { WebSocket: BlockedWebSocket, pollAfter: 1 } : { WebSocket: Stuck, pollTimeout: Infinity });
+      const got = [];
+      s.on('big', (x) => got.push(x));
+      if (mode === 'long polling') await waitFor(() => s.connected);
+      if (mode === 'answers') {
+        got.push(...await Promise.all(Array.from({ length: N }, (_, n) => s.request('big', n))));
+      } else s.emit('go');
+      await waitFor(() => got.length === N);
+      await sleep(100);
+      assert.deepEqual(got, Array.from({ length: N }, (_, n) => big + n));
+      const useful = N * big.length;
+      assert.ok(bytes < useful * 1.5, `${bytes} bytes for ${useful}`);
+    });
+  }
 });

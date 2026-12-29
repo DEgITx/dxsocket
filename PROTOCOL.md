@@ -182,6 +182,10 @@ accepted (`seq ≤ WELCOME.ack`). While there are such requests and no WebSocket
 SHOULD keep one long poll (`wait = pingInterval`, never 0) in flight to receive their answers as soon
 as they are ready. If the client limits the number of concurrent requests, long polls SHOULD NOT count.
 
+**Truncated responses.** After a response with `WELCOME.more` the client polls again for the rest. It
+SHOULD have at most one poll in flight for this and for long polling together: every request with the same
+`ack` is answered with the same messages, so parallel ones only download them several times.
+
 **Inbound ordering.** Concurrent HTTP requests may arrive out of order. The server SHOULD hold
 reliable messages with `seq > expected` received over HTTP and accept them once the gap is filled.
 The window MUST be bounded both in messages and in bytes (recommended: 1000 messages, 3 request
