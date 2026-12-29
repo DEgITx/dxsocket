@@ -182,7 +182,7 @@ goes into the library.
       `maxPayload`; byte limit for held HTTP messages; limit on WebSocket fragments per message; an
       Origin option for both transports (cross-site `text/plain` POSTs run with cookies).
 
-## Stage 7 — Release 0.x
+## Stage 7 — Release 1.0
 
 - [x] `README.md` (why, quick start, guide, options, deployment with nginx, differences),
       `MIGRATION.md` (semantic changes, server/client API mapping tables, checklist),
@@ -191,7 +191,7 @@ goes into the library.
       `scripts/build.js` (zero-dependency concatenating bundler with checks) →
       `dist/dxsocket.mjs` and `dist/dxsocket.js` (classic script, global `dxsocket`; not `io`,
       so it can coexist with socket.io's client during a migration); `prepack` builds and tests;
-      `CHANGELOG.md`; version 0.1.0. Checked by installing the packed tarball into a clean project.
+      `CHANGELOG.md`; version 1.0.0. Checked by installing the packed tarball into a clean project.
 - [x] Hand-written `types/{shared,server,client}.d.ts`, compile-checked by
       `test/types/usage.ts` (`cd bench && npm run typecheck`).
 - [x] Real browsers: `bench/browser.test.js` (Playwright; Chromium, Firefox, WebKit): RPC and
