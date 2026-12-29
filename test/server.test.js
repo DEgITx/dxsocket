@@ -599,3 +599,27 @@ describe('default limits', () => {
     }
   });
 });
+
+describe('events and shared handlers', () => {
+  test('an event without a listener goes to handle(); on() listeners take precedence', async () => {
+    await setup();
+    const log = [];
+    env.io.handle('shared', (socket, x) => { log.push(['shared', socket.id, x]); return 'ignored'; });
+    env.io.handle('both', () => log.push(['handler']));
+    env.io.handle('bad', async () => { throw new Error('boom'); });
+    const conn = nextConnection();
+    const { c } = await client();
+    const socket = await conn;
+    socket.handle('own', (x) => { log.push(['own', x]); });
+    socket.on('both', () => log.push(['listener']));
+    c.send([T.EVENT, 1, 'shared', 1]);
+    c.send([T.EVENT, 2, 'own', 2]);
+    c.send([T.EVENT, 3, 'both']);
+    c.send([T.EVENT, 4, 'bad']);
+    c.send([T.VOLATILE, 'own', 5]);
+    await waitFor(() => log.length === 4 && env.errors.length === 1);
+    assert.deepEqual(log, [['shared', socket.id, 1], ['own', 2], ['listener'], ['own', 5]]);
+    assert.equal(env.errors[0].message, 'boom');
+    await c.nothing(50); // events are never answered
+  });
+});

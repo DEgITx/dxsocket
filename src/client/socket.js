@@ -803,9 +803,21 @@ export class Socket extends Emitter {
     if (RESERVED_EVENTS.has(name)) return;
     try {
       for (const fn of this.#any) fn.call(this, name, ...args);
-      emitLocal.call(this, name, ...args);
+      if (emitLocal.call(this, name, ...args)) return;
     } catch (err) {
       this.#report(err);
+      return;
+    }
+    // Without a listener the event goes to the request handler. There is nobody to answer, so a
+    // RemoteError, which is meant for the sender, is dropped.
+    const onError = (err) => {
+      if (!(err instanceof RemoteError)) this.#report(err);
+    };
+    try {
+      const result = this.#handlers.get(name)?.apply(this, args);
+      if (result && typeof result.then === 'function') result.then(undefined, onError);
+    } catch (err) {
+      onError(err);
     }
   }
 
@@ -1519,7 +1531,8 @@ export class Socket extends Emitter {
 
   /**
    * Registers a handler for requests from the server: its return value (or resolved value) is
-   * the reply; a thrown RemoteError is sent as `FAIL APP`, other errors as `FAIL INTERNAL`.
+   * the reply; a thrown RemoteError is sent as `FAIL APP`, other errors as `FAIL INTERNAL`. Also
+   * called, without a reply, for events that have no `on()` listener (a RemoteError is ignored then).
    * @param {string} name
    * @param {(...args: any[]) => unknown} fn
    * @returns {this}

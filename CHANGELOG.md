@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added and changed
+
+- An event sent to a name that only has a `handle()` handler was silently ignored. It now runs the
+  handler, without a reply (both sides); a `RemoteError` thrown by it is ignored.
+
 ### Fixed
 
 - **Security:** out-of-order messages sent over HTTP were limited in number (1000) but not in size: one

@@ -65,7 +65,10 @@ export interface ServerOptions {
  */
 export type Middleware = (socket: Socket, next: (err?: Error & { data?: unknown }) => void) => void | Promise<void>;
 
-/** Shared request handler: `(socket, ...args)`; the (resolved) return value is the reply. */
+/**
+ * Shared request handler: `(socket, ...args)`; the (resolved) return value is the reply. Also called,
+ * without a reply, for events that have no `on()` listener (a `RemoteError` is ignored then).
+ */
 export type SharedHandler = (socket: Socket, ...args: any[]) => unknown;
 /** Per-socket request handler: `(...args)`; the (resolved) return value is the reply. */
 export type Handler = (...args: any[]) => unknown;

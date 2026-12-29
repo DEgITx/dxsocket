@@ -135,7 +135,10 @@ export class Socket extends Emitter {
   readonly volatile: this;
   compress(compress?: boolean): this;
 
-  /** Handler for requests from the server; the (resolved) return value is the reply. */
+  /**
+   * Handler for requests from the server; the (resolved) return value is the reply. Also called,
+   * without a reply, for events that have no `on()` listener (a `RemoteError` is ignored then).
+   */
   handle(name: string, fn: (...args: any[]) => unknown): this;
   unhandle(name: string): this;
   /**

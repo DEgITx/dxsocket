@@ -66,6 +66,9 @@ A request rejects only with:
 - `SessionLostError` — the session ended before the answer; it may or may not have been
   executed.
 
+An `emit` without a callback also runs the `io.handle` / `socket.handle` handler of that name (the
+result or a thrown `RemoteError` is ignored), unless there is an `on()` listener for it.
+
 ### Errors travel as errors
 
 Instead of the usual socket.io pattern of acknowledging with an error object:

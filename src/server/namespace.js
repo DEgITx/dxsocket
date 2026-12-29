@@ -56,7 +56,8 @@ export class Namespace extends Emitter {
   /**
    * Registers a request handler shared by all sockets of the namespace:
    * `(socket, ...args) => result | Promise<result>`. A thrown RemoteError is sent as
-   * `FAIL APP`, any other error as `FAIL INTERNAL`.
+   * `FAIL APP`, any other error as `FAIL INTERNAL`. Also called, without a reply, for events that
+   * have no `on()` listener.
    * @param {string} name
    * @param {(socket: import('./socket.js').Socket, ...args: any[]) => unknown} fn
    * @returns {this}

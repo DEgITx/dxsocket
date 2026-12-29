@@ -420,3 +420,48 @@ describe('answers and session loss', () => {
     }
   });
 });
+
+describe('events and handle()', () => {
+  test('an event from the server without a listener goes to handle()', async () => {
+    await setup();
+    const conn = nextConnection();
+    const s = client();
+    const log = [];
+    s.handle('job', (x) => { log.push(['handler', x]); return 'ignored'; });
+    s.handle('both', () => log.push(['handler']));
+    s.on('both', () => log.push(['listener']));
+    const socket = await conn;
+    socket.emit('job', 1);
+    socket.emit('both');
+    await waitFor(() => log.length === 2);
+    assert.deepEqual(log, [['handler', 1], ['listener']]);
+    assert.equal(await socket.request('job', 2), 'ignored');
+  });
+
+  test('a RemoteError of a handler run for an event is ignored, other errors are reported', async () => {
+    const errors = [];
+    await setup({ onError: (err) => errors.push(err.message) });
+    const conn = nextConnection();
+    const s = client();
+    const fail = {
+      sync: () => { throw new RemoteError('expected'); },
+      async: async () => { throw new RemoteError('expected'); },
+    };
+    let calls = 0;
+    for (const [name, fn] of Object.entries(fail)) {
+      env.io.handle(name, () => { calls++; return fn(); });
+      s.handle(name, () => { calls++; return fn(); });
+    }
+    env.io.handle('bug', () => { throw new Error('bug'); });
+    const socket = await conn;
+    for (const name of Object.keys(fail)) {
+      socket.emit(name); // an uncaught exception in the client would fail the test
+      s.emit(name);
+      await assert.rejects(socket.request(name), RemoteError);
+    }
+    s.emit('bug');
+    await waitFor(() => calls === 6 && errors.length > 0);
+    await sleep(20);
+    assert.deepEqual(errors, ['bug']);
+  });
+});

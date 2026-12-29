@@ -277,7 +277,9 @@ The client MUST NOT reconnect automatically after `ERROR`; the application decid
 
 ### 4.4 EVENT (2)
 
-`[2, seq, name, ...args]` — fire-and-forget event, delivered exactly once.
+`[2, seq, name, ...args]` — fire-and-forget event, delivered exactly once. It is never answered, also
+when the receiver passes it to the same handler as a `REQUEST` of that name: a failure that would be
+sent as `FAIL APP` is dropped then.
 
 ### 4.5 REQUEST (3) and REPLY (4)
 

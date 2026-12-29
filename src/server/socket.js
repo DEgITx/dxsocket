@@ -168,7 +168,8 @@ export class Socket extends Emitter {
   /**
    * Registers a request handler for this socket. Its return value (or resolved value) is the
    * reply; a thrown RemoteError is sent as `FAIL APP`, any other error as `FAIL INTERNAL`.
-   * Takes precedence over namespace handlers and `on()` listeners.
+   * Takes precedence over namespace handlers and `on()` listeners. Also called, without a reply,
+   * for events that have no `on()` listener (a RemoteError is ignored then).
    * @param {string} name
    * @param {(...args: any[]) => unknown} fn
    * @returns {this}
@@ -285,9 +286,23 @@ export class Socket extends Emitter {
     if (RESERVED_EVENTS.has(name)) return;
     try {
       for (const fn of this.#any) fn.call(this, name, ...args);
-      emitLocal.call(this, name, ...args);
+      if (emitLocal.call(this, name, ...args)) return;
     } catch (err) {
       this.server._reportError(err, this, name);
+      return;
+    }
+    // Without a listener the event goes to the request handler. There is nobody to answer, so a
+    // RemoteError, which is meant for the sender, is dropped.
+    const onError = (err) => {
+      if (!(err instanceof RemoteError)) this.server._reportError(err, this, name);
+    };
+    try {
+      const own = this.#handlers.get(name);
+      const shared = own ? undefined : this.nsp._handlers.get(name);
+      const result = own ? own.apply(this, args) : shared?.call(this.nsp, this, ...args);
+      if (result && typeof result.then === 'function') result.then(undefined, onError);
+    } catch (err) {
+      onError(err);
     }
   }
 
