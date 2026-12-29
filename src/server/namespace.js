@@ -161,11 +161,13 @@ export class Namespace extends Emitter {
           if (err) finish(err);
           else run(i + 1);
         };
+        // `throw undefined` and `Promise.reject()` are refusals too, unlike `next()`
+        const refuse = (err) => next(err || new Error('connection refused'));
         try {
           const r = list[i](socket, next);
-          if (r && typeof r.then === 'function') r.then(undefined, next);
+          if (r && typeof r.then === 'function') r.then(undefined, refuse);
         } catch (err) {
-          next(err);
+          refuse(err);
         }
       };
       if (ms > 0 && Number.isFinite(ms)) {

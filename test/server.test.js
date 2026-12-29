@@ -586,6 +586,27 @@ describe('sessions that were never created', () => {
   });
 });
 
+describe('a middleware that fails without a reason', () => {
+  for (const [name, fn] of [
+    ['Promise.reject()', () => Promise.reject()],
+    ['async throw null', async () => { throw null; }],
+    ['throw undefined', () => { throw undefined; }],
+    ['throw ""', () => { throw ''; }],
+  ]) {
+    test(`${name} refuses the client for good`, async () => {
+      await setup();
+      let connections = 0;
+      env.io.on('connection', () => connections++);
+      env.io.use(fn);
+      const { c } = await client(null);
+      c.send([T.HELLO, {}]);
+      assert.deepEqual(await c.next(), [T.ERROR, { message: 'connection refused' }]);
+      assert.equal(connections, 0);
+      assert.equal(env.io.sockets.sockets.size, 0);
+    });
+  }
+});
+
 describe('a middleware that does not call next()', () => {
   test('is a temporary refusal after middlewareTimeout, and the client can get in later', async () => {
     await setup({ middlewareTimeout: 80 });

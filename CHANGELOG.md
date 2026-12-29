@@ -20,6 +20,8 @@
 
 ### Fixed
 
+- **Security:** a middleware that threw or rejected without a reason (`Promise.reject()`) let the client in. It
+  refuses the client now.
 - **Security:** out-of-order messages sent over HTTP were limited in number (1000) but not in size: one
   client could make the server hold 1000 × `maxPayload`. They are now limited to three request bodies of
   the maximum size, and a request with dropped messages is answered at once (PROTOCOL.md §3.3).
