@@ -30,6 +30,8 @@
 - A late final refusal over one transport closed the session that the other one had opened meanwhile.
 - HTTP transport: messages that did not fit in one response (`WELCOME.more`) were downloaded several times
   by parallel requests. One poll at a time fetches them now.
+- HTTP transport: during long polling, answers were downloaded twice: in the response of their batch and by
+  the poll.
 - With `reconnection: false` or `reconnectionAttempts` used up, a client whose long polling did not work
   either kept trying forever. It now becomes inactive. After the loss of a connection, also of long polling,
   all attempts are available again.

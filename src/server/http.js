@@ -84,6 +84,12 @@ export async function handleHttp(server, req, res) {
   }
 
   const { session, resumed, reason, isNew } = r;
+  let answering = false;
+  /** Tells the polls held meanwhile that this response is about to carry the outbound messages. */
+  const answer = () => {
+    if (!answering) session.httpAnswering++;
+    answering = true;
+  };
   session.httpBegin();
   try {
     if (!session.ws) session.socket.conn = server._connInfo(req, 'http');
@@ -106,7 +112,7 @@ export async function handleHttp(server, req, res) {
     // the loss at once. The same goes for dropped messages: it cannot resend them before the response.
     const ack = isNew ? 0 : h.ack;
     const wait = reason || batch.dropped ? 0 : Math.min(h.wait, opts.httpWaitMax);
-    await hold(session, ack, requests, wait, () => gone, res);
+    await hold(session, ack, requests, wait, () => gone, res, answer);
     if (gone) return;
 
     const welcome = session.welcome(resumed, reason);
@@ -116,11 +122,13 @@ export async function handleHttp(server, req, res) {
       const out = session.outboundAfter(ack, opts.maxPayload);
       packets = out.packets;
       if (out.more) welcome.more = true;
+      else session.httpSent(res);
     }
     const list = [packControl([T.WELCOME, welcome]), ...packets];
     if (session.closed && session.closeInfo) list.push(packControl([T.CLOSE, ...session.closeInfo]));
     sendBatch(res, list);
   } finally {
+    if (answering) session.httpAnswered();
     session.httpEnd();
   }
 }
@@ -133,9 +141,10 @@ export async function handleHttp(server, req, res) {
  * @param {number} wait ms
  * @param {() => boolean} gone
  * @param {import('node:http').ServerResponse} res
+ * @param {() => void} answer called once the response is going to be sent within PARTIAL_DELAY
  * @returns {Promise<void>}
  */
-function hold(session, ack, requests, wait, gone, res) {
+function hold(session, ack, requests, wait, gone, res, answer) {
   const answered = (s) => session.isAnswered(s);
   const ready = () => session.closed || (requests.length > 0
     ? requests.every(answered)
@@ -143,22 +152,46 @@ function hold(session, ack, requests, wait, gone, res) {
   return new Promise((resolve) => {
     // setImmediate coalesces messages produced in the same tick
     if (wait <= 0 || ready()) {
+      answer();
       setImmediate(resolve);
       return;
     }
     let done = false;
     /** @type {NodeJS.Timeout | undefined} */
     let partial;
+    /** @type {NodeJS.Immediate | null} */
+    let deciding = null;
+    /** @type {NodeJS.Timeout | undefined} */
+    let recheck;
     const check = () => {
-      if (ready()) finish();
-      else if (!partial && requests.some(answered)) partial = setTimeout(finish, PARTIAL_DELAY);
+      if (done) return;
+      if (requests.length === 0 && !session.closed) {
+        // after the batches that the same change completes: they may carry the messages
+        if (ready()) deciding ??= setImmediate(decide);
+      } else if (ready()) {
+        finish();
+      } else if (!partial && requests.some(answered)) {
+        answer();
+        partial = setTimeout(finish, PARTIAL_DELAY);
+      }
+    };
+    /** For a long poll: answers unless another response takes care of the messages. */
+    const decide = () => {
+      deciding = null;
+      if (done || !ready()) return;
+      const ms = session.httpCoveredFor();
+      clearTimeout(recheck);
+      if (ms <= 0) finish();
+      else if (ms !== Infinity) recheck = setTimeout(check, ms);
     };
     const finish = () => {
       if (done) return;
       done = true;
+      answer();
       off();
       clearTimeout(timer);
       clearTimeout(partial);
+      clearTimeout(recheck);
       res.off('close', finish);
       setImmediate(resolve);
     };

@@ -802,6 +802,40 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
     });
   }
 
+  for (const mode of ['a poll waits for a slow answer', 'long polling']) {
+    test(`answers are not downloaded by a poll too: ${mode}`, async () => {
+      env = await startServer({ ackDelay: 10 });
+      const big = 'x'.repeat(20000);
+      env.io.handle('fast', async () => { await sleep(3); return big; });
+      env.io.handle('sync', () => big);
+      let release;
+      env.io.handle('slow', () => new Promise((r) => (release = r)));
+      let bytes = 0;
+      let requests = 0;
+      globalThis.fetch = async (...a) => {
+        requests++;
+        const res = await realFetch(...a);
+        bytes += Number(res.headers.get('content-length'));
+        return res;
+      };
+      const s = client({ WebSocket: Stuck, pollTimeout: mode === 'long polling' ? 20 : Infinity });
+      if (mode === 'long polling') await waitFor(() => s.connected);
+      const slow = s.request('slow');
+      await s.request('fast');
+      await sleep(50); // the poll is held
+      bytes = requests = 0;
+      const N = 30;
+      for (let n = 0; n < N; n++) assert.equal(await s.request(n % 2 ? 'fast' : 'sync'), big);
+      assert.ok(bytes < N * big.length * 1.2, `${bytes} bytes for ${N * big.length}`);
+      assert.ok(requests <= N + 3, `${requests} requests`);
+      // a new message is not held back by the unacknowledged one
+      const t0 = Date.now();
+      release('s');
+      assert.equal(await slow, 's');
+      assert.ok(Date.now() - t0 < 500, `took ${Date.now() - t0} ms`);
+    });
+  }
+
   for (const [late, final] of [[false, false], [true, false], [true, true]]) {
     test(`${final ? 'a final refusal' : 'retryAfter'} over the WebSocket ends when HTTP is accepted (${late ? 'late' : 'early'} refusal)`, async () => {
       env = await startServer({ ackDelay: 10 });

@@ -32,6 +32,8 @@ const MAX_HELD = 1000;
 const MAX_HELD_BODIES = 3;
 /** Accepted client requests not answered yet that we keep track of (HTTP wait rule 1). */
 const MAX_UNANSWERED = 10000;
+/** How long a held poll waits for the ack of messages that another response has carried, ms (PROTOCOL.md §3.3). */
+const POLL_GRACE = 1000;
 
 export class Session {
   /** @type {import('./server.js').Server} */
@@ -83,6 +85,10 @@ export class Session {
   #lastHttpAt = 0;
   /** @type {Set<() => void>} HTTP requests waiting for something to send */
   #httpWaiters = new Set();
+  /** HTTP responses that are about to be sent. */
+  httpAnswering = 0;
+  /** The last complete HTTP response: the last seq in it, and until when to wait for its ack. */
+  #httpSent = { seq: 0, until: 0 };
 
   /** @type {Map<number, Pending>} */
   #pending = new Map();
@@ -281,6 +287,40 @@ export class Session {
       bytes += pkt.size;
     }
     return { packets, more: false };
+  }
+
+  /**
+   * An HTTP response is being sent with all outbound messages the client does not have.
+   * @param {import('node:http').ServerResponse} res
+   */
+  httpSent(res) {
+    const sent = { seq: this.outSeq, until: Infinity };
+    this.#httpSent = sent;
+    res.once('finish', () => {
+      sent.until = Date.now() + POLL_GRACE;
+      this.#notifyHttp();
+    });
+    res.once('close', () => {
+      if (res.writableFinished) return;
+      sent.until = 0;
+      this.#notifyHttp();
+    });
+  }
+
+  /** A response counted in `httpAnswering` has been sent, or cannot be sent. */
+  httpAnswered() {
+    this.httpAnswering--;
+    this.#notifyHttp();
+  }
+
+  /**
+   * How long a held poll should leave the outbound messages to other HTTP responses, ms;
+   * `Infinity`: until the next progress.
+   */
+  httpCoveredFor() {
+    if (this.httpAnswering > 0) return Infinity;
+    if (this.outSeq > this.#httpSent.seq) return 0;
+    return Math.max(0, this.#httpSent.until - Date.now());
   }
 
   /**

@@ -389,6 +389,73 @@ describe('batches with several requests', () => {
   });
 });
 
+describe('a long poll next to a batch', () => {
+  /** A session with a held poll and a batch whose request waits for `release()`. */
+  async function start(signal) {
+    await setup();
+    let release;
+    env.io.handle('r', () => new Promise((r) => (release = () => r('done'))));
+    const { sid, token } = ids();
+    await post([[T.HELLO, { sid, token, create: true, ack: 0 }]]);
+    const poll = post([[T.HELLO, { sid, token, ack: 0, wait: 5000 }]]).then((r) => ({ ...r, at: Date.now() }));
+    await sleep(30);
+    const batch = fetch(env.httpUrl, {
+      method: 'POST', signal, body: JSON.stringify([[T.HELLO, { sid, token, ack: 0, wait: 5000 }], [T.REQUEST, 1, 'r']]),
+    }).then((r) => r.json());
+    batch.catch(() => {});
+    while (!release) await sleep(5);
+    return { sid, token, poll, batch, release, socket: [...env.io.sockets.sockets.values()][0] };
+  }
+  const reply = [T.REPLY, 1, 1, 'done'];
+
+  test('leaves the answer to the batch, and sends it too if no ack arrives', async () => {
+    const { poll, batch, release } = await start();
+    const t0 = Date.now();
+    release();
+    assert.deepEqual((await batch).slice(1), [reply]);
+    assert.ok(Date.now() - t0 < 300);
+    const r = await poll;
+    assert.deepEqual(r.msgs.slice(1), [reply]);
+    assert.ok(r.at - t0 >= 900 && r.at - t0 < 2000, `${r.at - t0} ms`);
+  });
+
+  test('goes on after the ack, and answers a newer message at once', async () => {
+    const { sid, token, poll, batch, release, socket } = await start();
+    release();
+    await batch;
+    await post([[T.HELLO, { sid, token, ack: 1 }]]);
+    await sleep(1200);
+    const t0 = Date.now();
+    socket.emit('new');
+    const r = await poll;
+    assert.deepEqual(r.msgs.slice(1), [[T.EVENT, 2, 'new']]);
+    assert.ok(r.at - t0 < 300);
+  });
+
+  test('answers a newer message at once without an ack', async () => {
+    const { poll, batch, release, socket } = await start();
+    release();
+    await batch;
+    const t0 = Date.now();
+    socket.emit('new');
+    const r = await poll;
+    assert.deepEqual(r.msgs.slice(1), [reply, [T.EVENT, 2, 'new']]);
+    assert.ok(r.at - t0 < 300);
+  });
+
+  test('answers at once when the client of the batch is gone', async () => {
+    const ctrl = new AbortController();
+    const { poll, release } = await start(ctrl.signal);
+    ctrl.abort();
+    await sleep(50);
+    const t0 = Date.now();
+    release();
+    const r = await poll;
+    assert.deepEqual(r.msgs.slice(1), [reply]);
+    assert.ok(r.at - t0 < 300, `${r.at - t0} ms`);
+  });
+});
+
 describe('temporary refusal', () => {
   test('ERROR carries retryAfter', async () => {
     await setup();

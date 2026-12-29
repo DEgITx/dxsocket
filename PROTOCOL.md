@@ -177,6 +177,13 @@ The server SHOULD wait a few milliseconds after the condition becomes true to co
 messages. So: a batch with requests and `wait > 0` is an ordinary request/response round trip
 (one RTT); a batch without requests and `wait > 0` is a **long poll**.
 
+**A long poll next to other responses.** A long poll that is already held when another response of the
+session is about to carry all outbound messages, or has just carried them, SHOULD NOT be answered with the
+same messages at once: the client would download them twice. The server keeps holding it until the client
+acknowledges them (the next `HELLO` does), but answers as soon as there is a newer message, when that
+response could not be sent, or when no acknowledgement arrives for a while after it was sent (recommended:
+1 s; the response may have been lost).
+
 **Missing answers.** A response may arrive without the answers of some requests that the server has
 accepted (`seq ≤ WELCOME.ack`). While there are such requests and no WebSocket is open, the client
 SHOULD keep one long poll (`wait = pingInterval`, never 0) in flight to receive their answers as soon
