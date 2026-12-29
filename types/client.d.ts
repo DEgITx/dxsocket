@@ -98,7 +98,9 @@ export class Socket extends Emitter {
   /**
    * Connection refused by the server (middleware: `err.message`, `err.data`; `err.retryAfter` if it is
    * temporary: the client tries again after that time plus the usual backoff) or attempt failed.
-   * `socket.active` tells whether the client keeps trying.
+   * `socket.active` tells whether the client keeps trying: it is false in the handler of the last
+   * error, when no `reconnectionAttempts` are left (then call `connect()` to start over). The same
+   * goes for `disconnect`.
    */
   on(event: 'connect_error', fn: (err: Error & { data?: unknown; retryAfter?: number }) => void): this;
   /** The transport went away (`transport close`, `ping timeout`, ...) or the session ended (`io server disconnect`, `io client disconnect`, `session lost`). */

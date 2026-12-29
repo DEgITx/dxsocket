@@ -667,6 +667,74 @@ describe('refusals, polls and giving up', { timeout: 30000 }, () => {
     assert.equal(reason, 'transport error');
   });
 
+  describe('giving up is reported once, with active === false', () => {
+    const down = async () => { await sleep(30); throw new TypeError('fetch failed'); };
+    const record = (s) => {
+      const log = [];
+      for (const e of ['disconnect', 'connect_error']) s.on(e, (x) => log.push([e, x.message ?? x, s.active]));
+      return log;
+    };
+    const ends = (log) => log.filter((x) => !x[2]);
+
+    test('WebSocket only', async () => {
+      env = await startServer();
+      const s = client({ WebSocket: BlockedWebSocket, http: false, reconnectionAttempts: 2 });
+      const log = record(s);
+      await waitFor(() => !s.active);
+      await sleep(50);
+      assert.deepEqual(log.map((x) => x[2]), [true, true, false]);
+    });
+
+    test('long polling fails last', async () => {
+      env = await startServer();
+      globalThis.fetch = down;
+      const s = client({ WebSocket: BlockedWebSocket, pollAfter: 1, reconnectionAttempts: 1, reconnectionDelay: 1 });
+      const log = record(s);
+      await waitFor(() => !s.active);
+      await sleep(50);
+      assert.deepEqual(ends(log), [['connect_error', 'connection failed: fetch failed', false]]);
+      assert.equal(log.at(-1)[2], false);
+    });
+
+    test('a connection by long polling is lost', async () => {
+      env = await startServer({ ackDelay: 10 });
+      const s = client({ WebSocket: Stuck, reconnection: false, pollTimeout: 20, timeout: 100 });
+      await waitFor(() => s.connected);
+      await sleep(150);
+      const log = record(s);
+      globalThis.fetch = down;
+      env.io.emit('wake');
+      await waitFor(() => !s.active);
+      await sleep(50);
+      assert.deepEqual(log, [['disconnect', 'transport error', false]]);
+    });
+
+    test('the WebSocket is lost; connect() in the handler starts over', async () => {
+      env = await startServer({ ackDelay: 10 });
+      const s = client({ http: false, reconnection: false });
+      await waitFor(() => s.connected);
+      const log = record(s);
+      s.once('disconnect', () => s.connect());
+      cut();
+      await waitFor(() => log.length === 1 && s.connected);
+      assert.deepEqual(log, [['disconnect', 'transport close', false]]);
+      assert.equal(s.recovered, true);
+    });
+
+    test('a temporary refusal without attempts left', async () => {
+      env = await startServer();
+      env.io.use((socket, next) => next(busy(10)));
+      for (const opts of [{ http: false }, { WebSocket: Stuck, pollTimeout: 20, timeout: 60 }]) {
+        const s = client({ reconnection: false, ...opts });
+        const log = record(s);
+        await waitFor(() => !s.active);
+        await sleep(100);
+        assert.equal(ends(log).length, 1, JSON.stringify(log));
+        assert.equal(log.at(-1)[2], false);
+      }
+    });
+  });
+
   test('reconnectionAttempts are available again after the loss of long polling', async () => {
     env = await startServer({ ackDelay: 10 });
     let opened = 0;

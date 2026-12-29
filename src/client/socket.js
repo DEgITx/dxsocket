@@ -455,8 +455,8 @@ export class Socket extends Emitter {
       ws = new WS(this.#url, SUBPROTOCOL);
     } catch (err) {
       this.#onWsAttemptFailed();
-      if (!this.connected) this.#lifecycle('connect_error', err);
       this.#scheduleReconnect(false);
+      if (!this.connected) this.#lifecycle('connect_error', err);
       return;
     }
     ws.binaryType = 'arraybuffer';
@@ -536,8 +536,9 @@ export class Socket extends Emitter {
   }
 
   /**
-   * The WebSocket is gone (closed, dead or failed): report, reconnect, and meanwhile send
-   * pending messages over HTTP.
+   * The WebSocket is gone (closed, dead or failed): reconnect, report, and meanwhile send
+   * pending messages over HTTP. Reported last, so that `active` is already false in the handler
+   * if there are no attempts left.
    * @param {string} reason
    * @param {boolean} immediate reconnect without backoff
    */
@@ -548,15 +549,12 @@ export class Socket extends Emitter {
     if (wasWs) {
       this.#via = null;
       this.connected = false;
-      this.#lifecycle('disconnect', reason);
-    } else if (!wasWelcomed) {
-      this.#onWsAttemptFailed();
-      if (this.#active && !this.connected) {
-        this.#lifecycle('connect_error', new Error(`connection failed: ${reason}`));
-      }
-    }
+    } else if (!wasWelcomed) this.#onWsAttemptFailed();
+    const failed = !wasWs && !wasWelcomed && this.#active && !this.connected;
+    this.#scheduleReconnect(immediate || (wasWs && reason === 'transport replaced'));
+    if (wasWs) this.#lifecycle('disconnect', reason);
+    else if (failed) this.#lifecycle('connect_error', new Error(`connection failed: ${reason}`));
     if (this.#active) {
-      this.#scheduleReconnect(immediate || (wasWs && reason === 'transport replaced'));
       this.#kickHttp();
       this.#poll();
     }
@@ -804,11 +802,10 @@ export class Socket extends Emitter {
     // failure that leads to long polling.
     this.#stopPollTimer();
     this.#dropTransport(WsCode.NORMAL);
-    // the application would take an error without `retryAfter` for the end
-    if (!final && !this.connected) this.#lifecycle('connect_error', err);
-    if (!this.#active || this.#ws) return;
     this.#scheduleReconnect(false, stale ? 0 : err.retryAfter);
-    if (final && !this.#active) this.#lifecycle('connect_error', err); // no attempts left: it is the end
+    // The application would take an error without `retryAfter` for the end, so it gets one only if
+    // there are no attempts left.
+    if (final ? !this.#active : !this.connected) this.#lifecycle('connect_error', err);
   }
 
   /** The server has accepted us over HTTP: an earlier `retryAfter` no longer applies (PROTOCOL.md §4.3). */
@@ -860,11 +857,10 @@ export class Socket extends Emitter {
     this.#sid = this.#token = null;
     this.#ensureIds();
     if (this.#pollMode) this.#httpRetryAfter(this.#backoff(0)); // long polling reconnects by itself
-    if (wasConnected) {
-      this.#attempts = 0; // as after any other loss of a connection
-      this.#lifecycle('disconnect', reason || 'io server disconnect');
-    }
+    if (wasConnected) this.#attempts = 0; // as after any other loss of a connection
     this.#scheduleReconnect(false);
+    if (wasConnected) this.#lifecycle('disconnect', reason || 'io server disconnect');
+    else if (!this.#active) this.#lifecycle('connect_error', new Error(`connection failed: ${reason || 'closed'}`));
   }
 
   /**
@@ -1150,7 +1146,9 @@ export class Socket extends Emitter {
     };
     abortAfter(wait + this.#opts.timeout);
     let ok = false;
-    let retryAfter = 0;
+    /** The server refused us temporarily. @type {(Error & { retryAfter?: number }) | null} */
+    let refused = null;
+    let failure = 'invalid response';
     try {
       // Also when resuming: if the session is gone, the server authenticates a new one with it.
       const auth = await this.#resolveAuth();
@@ -1188,11 +1186,9 @@ export class Socket extends Emitter {
         // final one, is out of date and only means that this batch has to be sent again.
         if (hello.create && this.#established) throw err;
         if (err.retryAfter !== undefined) {
-          retryAfter = err.retryAfter;
+          refused = err;
           // the server only refuses to create sessions, so the one we were polling is gone
-          if (this.#via === 'http') this.#httpDisconnected('session lost', retryAfter);
-          // without long polling, the attempt to open the WebSocket reports it
-          if (epoch === this.#epoch && this.#pollMode && !this.connected) this.#lifecycle('connect_error', err);
+          if (this.#via === 'http') this.#httpDisconnected('session lost', err.retryAfter);
           throw err;
         }
         this.#onRefused(err);
@@ -1201,6 +1197,7 @@ export class Socket extends Emitter {
       ok = this.#onHttpResponse(msgs, entries);
     } catch (err) {
       ok = false;
+      failure = err?.message ?? String(err);
       if (err?.name !== 'AbortError' && Date.now() - startedAt < HTTP_FAST_FAIL) notDelivered = true;
     } finally {
       clearTimeout(timer);
@@ -1231,7 +1228,7 @@ export class Socket extends Emitter {
           this.#poll();
         } else if (this.#active && !released) {
           if (fetchesMore) this.#more = true;
-          this.#onHttpFailure(retryAfter);
+          this.#onHttpFailure(failure, refused);
         }
       } else {
         // The session was replaced meanwhile, maybe by this very response: go on in the new one.
@@ -1269,8 +1266,12 @@ export class Socket extends Emitter {
     return true;
   }
 
-  /** @param {number} minDelay ms before the next attempt */
-  #onHttpFailure(minDelay) {
+  /**
+   * @param {string} reason
+   * @param {(Error & { retryAfter?: number }) | null} refused the temporary refusal, if it was one
+   */
+  #onHttpFailure(reason, refused) {
+    const minDelay = refused?.retryAfter ?? 0;
     this.#httpFailures++;
     if (this.#via === 'http' && this.#httpFailures >= 2) {
       const epoch = this.#epoch;
@@ -1279,10 +1280,16 @@ export class Socket extends Emitter {
     }
     // Neither transport works and the WebSocket is not going to be tried again.
     if (this.#pollMode && !this.connected && !this.#frozen && !this.#ws && !this.#reconnectTimer &&
-        !this.#poller && this.#exhausted()) this.#giveUp();
+        !this.#poller && this.#exhausted()) {
+      this.#giveUp();
+      this.#lifecycle('connect_error', refused ?? new Error(`connection failed: ${reason}`));
+      return; // the handler may have called connect()
+    }
     if (!this.#active) return;
     const n = Math.min(this.#httpFailures, 5);
     this.#httpRetryAfter(minDelay + Math.min(5000, 250 * 2 ** n) * (1 - Math.random() * 0.5), minDelay > 0);
+    // without long polling, the attempt to open the WebSocket reports it
+    if (refused && this.#pollMode && !this.connected) this.#lifecycle('connect_error', refused);
   }
 
   /**

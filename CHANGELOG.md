@@ -39,6 +39,8 @@
 - With `reconnection: false` or `reconnectionAttempts` used up, a client whose long polling did not work
   either kept trying forever. It now becomes inactive. After the loss of a connection, also of long polling,
   all attempts are available again.
+- A client that gave up could do so without any event, and `active` was still true in the handler of its last
+  `connect_error` or `disconnect`. The end is always reported now, with `active === false`.
 
 ## 1.0.0 — 2026-12-29
 
