@@ -182,7 +182,9 @@ session is about to carry all outbound messages, or has just carried them, SHOUL
 same messages at once: the client would download them twice. The server keeps holding it until the client
 acknowledges them (the next `HELLO` does), but answers as soon as there is a newer message, when that
 response could not be sent, or when no acknowledgement arrives for a while after it was sent (recommended:
-1 s; the response may have been lost).
+1 s; the response may have been lost). So a client that has a long poll in flight and receives messages in
+another response SHOULD acknowledge them soon (recommended: 300 ms) with a batch of only `HELLO` and
+`wait = 0`, unless another request has carried the ack by then.
 
 **Missing answers.** A response may arrive without the answers of some requests that the server has
 accepted (`seq ≤ WELCOME.ack`). While there are such requests and no WebSocket is open, the client

@@ -35,7 +35,7 @@
 - HTTP transport: messages that did not fit in one response (`WELCOME.more`) were downloaded several times
   by parallel requests. One poll at a time fetches them now.
 - HTTP transport: during long polling, answers were downloaded twice: in the response of their batch and by
-  the poll.
+  the poll. The client acknowledges them within 300 ms, also when it has nothing else to send.
 - With `reconnection: false` or `reconnectionAttempts` used up, a client whose long polling did not work
   either kept trying forever. It now becomes inactive. After the loss of a connection, also of long polling,
   all attempts are available again.

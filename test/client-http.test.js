@@ -533,7 +533,7 @@ describe('temporary refusal', { timeout: 10000 }, () => {
   });
 });
 
-describe('refusals, polls and giving up', { timeout: 15000 }, () => {
+describe('refusals, polls and giving up', { timeout: 30000 }, () => {
   const Stuck = slowWebSocket(new Promise(() => {}));
   const busy = (retryAfter) => Object.assign(new Error('busy'), { retryAfter });
   const realFetch = globalThis.fetch;
@@ -799,6 +799,39 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
       const delays = tries.map(([a, b]) => b - a).sort((a, b) => a - b);
       assert.ok(delays[0] >= 595, `${delays[0]} ms`);
       assert.ok(delays[N - 1] - delays[0] > 50, `all within ${delays[N - 1] - delays[0]} ms`);
+    });
+  }
+
+  for (const mode of ['a poll waits for a slow answer', 'long polling']) {
+    test(`the last answer before a pause is not downloaded by a poll too: ${mode}`, async () => {
+      env = await startServer({ ackDelay: 10 });
+      const big = 'x'.repeat(20000);
+      env.io.handle('fast', async () => { await sleep(3); return big; });
+      let release;
+      env.io.handle('slow', () => new Promise((r) => (release = r)));
+      let bytes = 0;
+      let requests = 0;
+      globalThis.fetch = async (...a) => {
+        requests++;
+        const res = await realFetch(...a);
+        bytes += Number(res.headers.get('content-length'));
+        return res;
+      };
+      const s = client({ WebSocket: Stuck, pollTimeout: mode === 'long polling' ? 20 : Infinity });
+      if (mode === 'long polling') await waitFor(() => s.connected);
+      const slow = s.request('slow');
+      await s.request('fast');
+      await sleep(400); // the poll is held, everything is acknowledged
+      bytes = requests = 0;
+      assert.equal(await s.request('fast'), big);
+      await sleep(1500);
+      assert.ok(bytes < big.length * 1.2, `${bytes} bytes for ${big.length}`);
+      assert.equal(requests, 2); // the request and the ack; the poll is still held
+      assert.equal(serverSockets()[0]._session.bufferedCount, 0);
+      const t0 = Date.now();
+      release('s');
+      assert.equal(await slow, 's');
+      assert.ok(Date.now() - t0 < 300, `took ${Date.now() - t0} ms`);
     });
   }
 

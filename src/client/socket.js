@@ -83,6 +83,11 @@ const MAX_HTTP_IN_FLIGHT = 4;
 /** Delay before resending messages an HTTP response did not acknowledge. */
 const HTTP_RESEND_DELAY = 500;
 /**
+ * How long messages from an HTTP response wait for a request that acknowledges them. Less than the
+ * second after which the server repeats them in the long poll it holds (PROTOCOL.md §3.3).
+ */
+const HTTP_ACK_DELAY = 300;
+/**
  * An HTTP request failing at the network level faster than this most likely never reached the
  * server: its messages are not considered transmitted (PROTOCOL.md §8.3).
  */
@@ -307,6 +312,10 @@ export class Socket extends Emitter {
   /** `#httpRetryTimer` waits for the `retryAfter` of a refusal. */
   #httpRefused = false;
   #httpFailures = 0;
+  /** The highest ack sent in a HELLO over HTTP. */
+  #httpAcked = 0;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  #httpAckTimer = null;
   /** The last response was truncated (`WELCOME.more`): the next poll fetches the rest. */
   #more = false;
   #pollMode = false;
@@ -1148,6 +1157,7 @@ export class Socket extends Emitter {
       if (epoch !== this.#epoch) return; // the entries belong to the new session now
       if (ctrl.signal.aborted) throw new Error('aborted');
       const hello = this.#hello();
+      this.#httpAcked = this.#inSeq;
       hello.wait = wait;
       if (auth !== undefined) hello.auth = auth;
       wasSent = entries.map((e) => e.sent);
@@ -1330,6 +1340,8 @@ export class Socket extends Emitter {
     for (const c of this.#httpControllers) c.abort();
     this.#httpControllers.clear();
     this.#clearHttpRetry();
+    if (this.#httpAckTimer) clearTimeout(this.#httpAckTimer);
+    this.#httpAckTimer = null;
     this.#more = false;
     this.#stopPollTimer();
     this.#pollMode = false;
@@ -1378,7 +1390,13 @@ export class Socket extends Emitter {
   // ---------------------------------------------------------------- acks and buffer
 
   #scheduleAck() {
-    if (!this.#welcomed) return; // over HTTP the next HELLO carries the ack
+    if (!this.#welcomed) { // over HTTP the next HELLO carries the ack
+      this.#httpAckTimer ??= setTimeout(() => {
+        this.#httpAckTimer = null;
+        this.#flushHttpAck();
+      }, HTTP_ACK_DELAY);
+      return;
+    }
     if (++this.#unacked >= this.#opts.ackThreshold) {
       this.#flushAck();
     } else if (!this.#ackTimer) {
@@ -1395,6 +1413,15 @@ export class Socket extends Emitter {
     if (this.#unacked === 0 || !this.#ws || !this.#welcomed) return;
     this.#unacked = 0;
     this.#rawSend([T.ACK, this.#inSeq]);
+  }
+
+  /**
+   * Acknowledges messages that came in the response of a batch while a long poll is held: without
+   * another request the server would send them again in that poll.
+   */
+  #flushHttpAck() {
+    if (!this.#poller || this.#httpAcked >= this.#inSeq || this.#httpRetryTimer || !this.#httpUsable()) return;
+    this.#httpSend([], 0, false);
   }
 
   /** @param {number} n */
@@ -1469,6 +1496,7 @@ export class Socket extends Emitter {
       }
     }
     this.#inSeq = 0;
+    this.#httpAcked = 0;
     this.#unacked = 0;
     this.#renumber(keep);
     this.#established = false;
@@ -1536,6 +1564,7 @@ export class Socket extends Emitter {
     this.#outBytes = 0;
     this.#outSeq = 0;
     this.#inSeq = 0;
+    this.#httpAcked = 0;
     this.#unacked = 0;
     this.#sid = this.#token = null;
     this.#established = false;
