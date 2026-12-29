@@ -31,6 +31,13 @@ server.on('connection', (socket) => {
 });
 server.of('/admin').to('a').to('b').volatile.emit('x', new Uint8Array(2));
 void server.fetchSockets().then((list) => list.map((s) => s.rooms.size));
+server.handleUpload('photo', {
+  dir: '/tmp/uploads',
+  maxSize: 1e9,
+  owner: (socket) => socket.data.user?.id,
+  check: async (socket, { size, meta }) => { if (size > meta.limit) throw new RemoteError('too large'); },
+}, async (socket, { path, size }) => ({ path: path.toUpperCase(), size: size.toFixed() }));
+server.of('/admin').handleUpload('x', { dir: 'x' }, () => {});
 server.close();
 
 const opts: ClientOptions = { auth: async () => ({ token: 'x' }), onDrop: (lost) => lost.map((l) => l.event) };
@@ -50,6 +57,12 @@ s.timeout(5000).request<{ page: number }>('posts.list', 1)
   });
 s.emit('chat', 'hi').volatile.emit('typing');
 s.probe();
+const up = s.upload<{ path: string }>('photo', new Blob(['x']), {
+  meta: { limit: 5 }, onProgress: (loaded, total) => console.log(loaded / total), signal: new AbortController().signal,
+});
+console.log(up.id.length);
+up.then((r) => r.path.toUpperCase());
+void s.upload('photo', new Uint8Array(3), { id: up.id });
 const n: number = s.bufferedCount;
 void n;
 s2.disconnect();

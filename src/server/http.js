@@ -8,6 +8,7 @@ import { HTTP_BODY_OVERHEAD, T } from '../shared/constants.js';
 import { ProtocolError } from '../shared/errors.js';
 import { parseHello } from './hello.js';
 import { packControl } from './packet.js';
+import { handleUploadRequest } from './upload.js';
 
 /** Message types a client may put in a batch after HELLO. */
 const ALLOWED = new Set([T.EVENT, T.REQUEST, T.REPLY, T.FAIL, T.VOLATILE, T.ACK, T.CLOSE]);
@@ -16,6 +17,7 @@ const ALLOWED = new Set([T.EVENT, T.REQUEST, T.REPLY, T.FAIL, T.VOLATILE, T.ACK,
 const PARTIAL_DELAY = 10;
 
 const VERSION_RE = /[?&]v=1(?:&|$)/;
+const UPLOAD_RE = /[?&]upload=1(?:&|$)/;
 
 /**
  * @param {import('./server.js').Server} server
@@ -37,6 +39,7 @@ export async function handleHttp(server, req, res) {
     }
     if (!allowed) return plain(res, 403, 'forbidden');
   }
+  if (UPLOAD_RE.test(req.url ?? '')) return handleUploadRequest(server, req, res);
 
   let gone = false;
   res.once('close', () => {

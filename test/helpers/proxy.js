@@ -104,6 +104,10 @@ export async function startProxy(targetPort) {
         }, ms).unref();
       }
     },
+    /** New connections go to another port (the server was restarted). */
+    retarget(port) {
+      targetPort = port;
+    },
     /** Refuses new connections. */
     refuse(on) {
       refuse = on;

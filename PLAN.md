@@ -24,7 +24,7 @@ goes into the library.
 | Auth | Once per session (`HELLO.auth` → `io.use`, re-checked on resume), user kept in `socket.data`; no credentials in every request |
 | HTTP transport | Used for every message while the WebSocket is not open (start, reconnects), not only as a fallback; long polling only after repeated WebSocket failures |
 | HTTP "transmitted" | A batch rejected before processing (400/403/405/413/503) or failing at the network level within 1 s does not count as transmitted, so offline emits survive a session loss |
-| Large uploads | Not a library feature: app-level chunks over reliable messages (no retry logic needed — chunks survive reconnects) or a plain HTTP upload; keep `maxPayload` moderate to avoid head-of-line blocking |
+| Large uploads | A library feature since 1.1 (it was "not a library feature: app-level chunks"). Talkvio showed what that means: every application writes its own chunks, retries and limits, and gets slow networks wrong. Parts are HTTP requests, not messages: no head-of-line blocking, backpressure from the disk to the client, `fetch` reads the file without copying it to the memory. Measured with a simulated link: 1 Mbit/s with a drop every 15 s — HTTP parts 32 s, reliable messages of 64 KiB 31–40 s, of 3 MiB never. State on the disk and an `id` of its own instead of the session: survives restarts and page reloads |
 | Closing beacon | On final `pagehide` the client sends `[HELLO, CLOSE]` by `sendBeacon` always (first), plus CLOSE over the WebSocket; a closing batch that cannot resume never creates a session |
 | Browser global | The classic-script bundle defines `window.dxsocket` (`dxsocket.io()`), not `window.io`, so socket.io's client can be loaded on the same page during a migration |
 | HTTP body size | `maxPayload + 64 KiB`: a message of up to `maxPayload` always fits next to `HELLO`; clients keep the messages of a batch within `maxPayload` |
@@ -195,6 +195,16 @@ goes into the library.
       middlewares that never call `next()`.
 - [ ] From the same review: limit on WebSocket fragments per message; an
       Origin option for both transports (cross-site `text/plain` POSTs run with cookies).
+
+## Uploads (1.1)
+
+- [x] Protocol §3.4, `src/server/upload.js`, `src/client/upload.js`, types, README.
+- [x] `test/upload.test.js`: broken, silent and refused connections, restarts of the server, continuing by `id`,
+      owners, cancel, limits; browsers: a real `File` through broken connections and a page reload.
+- [x] 1 GB: 47 MB more on the server, 56 MB on a Node client.
+- [ ] Uploads in the soak run.
+- [ ] Progress inside a part (needs `XMLHttpRequest`); now the steps are about 2 s.
+- [ ] Storage other than a directory (S3), when somebody needs it.
 
 ## Stage 7 — Release 1.0
 

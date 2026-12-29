@@ -200,9 +200,43 @@ never buffered (use them for cursor positions, typing indicators).
 
 `ArrayBuffer`, typed arrays and `Buffer` can appear anywhere in the arguments; they travel as raw
 bytes, not base64. The server receives `Buffer`, the client `Uint8Array`. The maximum message
-size is `maxPayload` (1 MiB by default); for larger files send chunks (they are reliable and
-survive reconnects) or use a plain HTTP upload. A large message on a slow connection may take longer
-than the heartbeat timeout: a transfer that makes progress is never treated as a dead connection.
+size is `maxPayload` (1 MiB by default); files go with `upload()`, see below. A large message on a slow connection
+may take longer than the heartbeat timeout: a transfer that makes progress is never treated as a dead connection.
+
+### Files
+
+```js
+// client: a File / Blob of any size (or bytes)
+const up = socket.upload('avatar', file, {
+  meta: { crop: [0, 0, 100, 100] },
+  onProgress: (loaded, total) => bar.set(loaded / total),
+  signal, // AbortSignal: cancels
+});
+const { url } = await up; // what the handler has returned; RemoteError if it refused
+
+// server
+io.handleUpload('avatar', {
+  dir: '/data/uploads',                       // unfinished files; best on the disk where they go in the end
+  maxSize: 50e6,                              // 100 MiB by default
+  owner: (socket) => socket.data.user?.id,    // only the same user can continue an upload
+  check: (socket, { size, meta }) => {        // before the first byte
+    if (!socket.data.user) throw new RemoteError('log in first');
+  },
+}, async (socket, { path, size, meta }) => {  // the complete file
+  await rename(path, target);                 // take it or read it: afterwards it is deleted
+  return { url };
+});
+```
+
+- The file goes in parts over HTTP, next to the messages: other requests stay fast, and neither side keeps the file
+  in memory. The size of the parts follows the speed of the network (128 KiB – 8 MiB).
+- After a lost connection, a lost session or a restart of the server the upload goes on from where it stopped. To
+  continue it after a reload of the page keep `up.id` and pass it as `id` with the same file.
+- `meta` and the name of a file are what the client says: check the content.
+- The handler runs once per upload. Only if the server goes down while it is running does it run again after the restart.
+- Up to `maxUploads` (3) files go at the same time, the others wait.
+- A proxy in front must let bodies of 8 MiB through (nginx: `client_max_body_size`), smaller limits only cost
+  speed. `proxy_request_buffering off` lets interrupted parts count.
 
 ### Namespaces and middlewares
 
@@ -279,6 +313,7 @@ Client (`io(url, options)`) — see [types/client.d.ts](types/client.d.ts):
 | `resendUnacked` | `false` | after a session loss, resend sent-but-unacknowledged messages |
 | `onDrop` | — | `(events) => void`: events dropped after a session loss |
 | `maxBufferedMessages` / `maxBufferedBytes` | 10000 / 64 MiB | outbound buffer limits (`emit` throws `RangeError` beyond) |
+| `maxUploads` | 3 | files uploaded at the same time |
 | `withCredentials` | `false` | cookies with cross-origin HTTP requests |
 | `WebSocket` | `globalThis.WebSocket` | custom implementation (e.g. `ws` in older runtimes) |
 
@@ -296,6 +331,8 @@ location /dxsocket {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_read_timeout 60s;   # > pingInterval + pingTimeout, and > httpWaitMax for long polls
     proxy_buffering off;
+    client_max_body_size 9m;       # uploads: parts of up to 8 MiB
+    proxy_request_buffering off;
 }
 ```
 

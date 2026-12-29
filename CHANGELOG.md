@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 — unreleased
+
+### Added
+
+- **Uploads** (PROTOCOL.md §3.4): `socket.upload(name, file)` and `io.handleUpload(name, { dir }, handler)`. Files of any
+  size, sent in parts over HTTP next to the messages and written straight to the disk. They go on after a lost
+  connection or session, a restart of the server, and, with `id`, after a reload of the page.
+
 ## 1.0.1 — 2026-12-29
 
 ### Added and changed

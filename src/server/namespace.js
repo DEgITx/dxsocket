@@ -2,6 +2,7 @@
 
 import { Emitter } from '../shared/emitter.js';
 import { BroadcastOperator } from './broadcast.js';
+import { UploadStore } from './upload.js';
 
 const emitLocal = Emitter.prototype.emit;
 
@@ -21,6 +22,8 @@ export class Namespace extends Emitter {
   _rooms = new Map();
   /** @internal @type {Map<string, Function>} */
   _handlers = new Map();
+  /** @internal @type {Map<string, UploadStore>} */
+  _uploads = new Map();
   /** @type {Middleware[]} */
   #middlewares = [];
 
@@ -71,6 +74,21 @@ export class Namespace extends Emitter {
   /** @returns {this} */
   unhandle(name) {
     this._handlers.delete(name);
+    return this;
+  }
+
+  /**
+   * Receives files sent with `socket.upload(name, file)`. They are written to `opts.dir` as they arrive, so
+   * their size does not matter for the memory, and interrupted ones go on, also after a restart. The handler
+   * gets the path of the complete file: it moves or reads the file, which is deleted afterwards. Its result (JSON)
+   * is what `upload()` resolves with; a thrown RemoteError rejects it.
+   * @param {string} name
+   * @param {import('./upload.js').UploadOptions} opts
+   * @param {import('./upload.js').UploadHandler} fn
+   * @returns {this}
+   */
+  handleUpload(name, opts, fn) {
+    this._uploads.set(name, new UploadStore(this.server, `${this.name} ${name}`, opts, fn));
     return this;
   }
 

@@ -47,6 +47,11 @@ before(async () => {
   io = new Server(http, { pingInterval: 1000, pingTimeout: 1000, ackDelay: 20 });
   io.handle('add', (socket, a, b) => a + b);
   io.handle('echo', (socket, x) => x);
+  io.handleUpload('file', { dir: join(dir, 'uploads') }, async (socket, { path, size, meta }) => {
+    let sum = 0;
+    for (const byte of await readFile(path)) sum += byte;
+    return { size, sum, name: meta.name };
+  });
   await new Promise((r) => http.listen(0, '127.0.0.1', r));
   url = `http://127.0.0.1:${http.address().port}/`;
 });
@@ -198,6 +203,32 @@ for (const name of BROWSERS) {
 
     // Leaving by navigation; Playwright's page.close() does not reliably run unload handlers to
     // completion in every engine, so it is not used here.
+    test('a file goes on after broken connections and a reload of the page', async () => {
+      const page = await browser.newPage();
+      await page.goto(url);
+      await page.waitForFunction(() => window.ready);
+      const start = (id) => page.evaluate((id) => {
+        const file = new File([new Uint8Array(30_000_000).fill(7)], 'a.bin');
+        window.progress = [];
+        window.up = window.socket.upload('file', file, { id, meta: { name: file.name }, onProgress: (n) => window.progress.push(n) });
+        window.up.catch(() => {});
+        return window.up.id;
+      }, id);
+      const id = await start();
+      for (let i = 0; i < 3; i++) {
+        await sleep(30);
+        http.closeAllConnections();
+      }
+      await page.waitForFunction(() => window.progress.at(-1) > 0);
+      const before = await page.evaluate(() => window.progress.at(-1));
+      await page.reload();
+      await page.waitForFunction(() => window.ready);
+      assert.equal(await start(id), id);
+      assert.deepEqual(await page.evaluate(() => window.up), { size: 30_000_000, sum: 210_000_000, name: 'a.bin' });
+      assert.ok(await page.evaluate(() => window.progress[0]) >= before);
+      await page.close();
+    });
+
     test('leaving the page ends the session at once (WebSocket and sendBeacon)', async () => {
       for (const blockWs of [false, true]) {
         const { context, page, socket } = await open(blockWs

@@ -79,6 +79,38 @@ export type SharedHandler = (socket: Socket, ...args: any[]) => unknown;
 /** Per-socket request handler: `(...args)`; the (resolved) return value is the reply. */
 export type Handler = (...args: any[]) => unknown;
 
+export interface UploadInfo {
+  /** A secret of the client: do not show it to others. */
+  id: string;
+  /** Bytes. */
+  size: number;
+  /** What the client sent along. Not checked by anybody yet. */
+  meta: any;
+}
+
+export interface UploadOptions {
+  /**
+   * Directory of unfinished uploads, created if needed. Only for this: unfinished files and answers in it are deleted
+   * after `expires`. If it is on the disk where the files go in the end, moving them is instant.
+   */
+  dir: string;
+  /** Bytes, default 100 MiB. */
+  maxSize?: number;
+  /** ms, how long unfinished uploads and answers are kept, default 48 hours. */
+  expires?: number;
+  /** Called once, before the first byte: throw a `RemoteError` to refuse. */
+  check?: (socket: Socket, upload: UploadInfo) => unknown;
+  /** Whose upload it is (e.g. the user id): only the same owner can continue it. */
+  owner?: (socket: Socket) => string | number | null | undefined;
+}
+
+/**
+ * Gets the complete file: moves or reads it, afterwards it is deleted. The (resolved) return value, JSON, is what
+ * `upload()` on the client resolves with; a thrown `RemoteError` rejects it. Called once per upload, except when the
+ * server goes down while it is running: then once more after the restart.
+ */
+export type UploadHandler = (socket: Socket, file: UploadInfo & { path: string }) => unknown;
+
 export class Server {
   /**
    * `new Server()` — attach later with `attach()` or `listen()`;
@@ -114,6 +146,7 @@ export class Server {
   use(fn: Middleware): this;
   handle(name: string, fn: SharedHandler): this;
   unhandle(name: string): this;
+  handleUpload(name: string, opts: UploadOptions, fn: UploadHandler): this;
   emit(event: string, ...args: any[]): boolean;
   send(...args: any[]): boolean;
   to(rooms: string | string[]): BroadcastOperator;
@@ -148,6 +181,8 @@ export class Namespace extends Emitter {
    */
   handle(name: string, fn: SharedHandler): this;
   unhandle(name: string): this;
+  /** Receives files sent with `socket.upload(name, file)`. They go straight to the disk. */
+  handleUpload(name: string, opts: UploadOptions, fn: UploadHandler): this;
 
   /** Sends an event to every socket of the namespace (reliable; buffered for detached sessions). */
   emit(event: string, ...args: any[]): boolean;

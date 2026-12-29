@@ -57,6 +57,8 @@ export interface ClientOptions {
    * networks swallow the handshake), default 5000; `Infinity` turns this off.
    */
   pollTimeout?: number;
+  /** Files uploaded at the same time, the others wait, default 3. */
+  maxUploads?: number;
   /** Send cookies with cross-origin HTTP requests, default false. */
   withCredentials?: boolean;
   /** React to page visibility/online/pageshow/pagehide events (browsers), default true. */
@@ -64,6 +66,23 @@ export interface ClientOptions {
   /** WebSocket implementation, default `globalThis.WebSocket`. */
   WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket;
 }
+
+export interface UploadParams {
+  /** JSON for the application, comes to the handler along with the file. */
+  meta?: unknown;
+  /** `id` of an upload started earlier, to continue it (e.g. after a reload of the page). */
+  id?: string;
+  /** Bytes the server has. */
+  onProgress?: (loaded: number, total: number) => void;
+  /** Cancels the upload; the server deletes what it has. */
+  signal?: AbortSignal;
+}
+
+/** Resolves with the result of the handler. */
+export type Upload<T = any> = Promise<T> & {
+  /** Keep it to continue the upload later. It is a secret: who knows it can continue the upload too. */
+  readonly id: string;
+};
 
 /**
  * A client socket: one session with one namespace. Emits are reliable (exactly once, in order)
@@ -139,6 +158,12 @@ export class Socket extends Emitter {
    * `TimeoutError` (see `timeout()`), `SessionLostError` or `RangeError`.
    */
   request<T = any>(event: string, ...args: any[]): Promise<T>;
+  /**
+   * Sends a file of any size to `io.handleUpload(name, ...)`: in parts over HTTP, next to the messages. It goes on
+   * by itself after a lost connection or session and after a restart of the server. Rejects with
+   * `RemoteError` (refused or failed), `SessionLostError` (`disconnect()`) or the reason of `signal`.
+   */
+  upload<T = any>(name: string, data: Blob | ArrayBuffer | ArrayBufferView | string, params?: UploadParams): Upload<T>;
   /** Alias of `request()`. */
   emitWithAck<T = any>(event: string, ...args: any[]): Promise<T>;
   /** Timeout of the next request. */

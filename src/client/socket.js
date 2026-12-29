@@ -9,6 +9,8 @@ import {
   CloseCode, FRAGMENT_LAST, FRAGMENT_MORE, FailCode, RESERVED_EVENTS, SUBPROTOCOL, T, WsCode, progressInterval,
 } from '../shared/constants.js';
 import { RemoteError, SessionLostError, TimeoutError } from '../shared/errors.js';
+import { newId } from './id.js';
+import { startUpload } from './upload.js';
 
 const emitLocal = Emitter.prototype.emit;
 
@@ -43,6 +45,7 @@ const emitLocal = Emitter.prototype.emit;
  *   polling (the WebSocket keeps being retried), default 3
  * @property {number} [pollTimeout] ms without an open WebSocket before switching to long polling,
  *   even if no attempt has failed yet (some networks swallow the handshake), default 5000
+ * @property {number} [maxUploads] files uploaded at the same time, the others wait, default 3
  * @property {boolean} [withCredentials] send cookies with cross-origin HTTP requests, default false
  * @property {boolean} [lifecycle] listen to page visibility/online/pageshow/pagehide events,
  *   default true (browsers only)
@@ -71,6 +74,7 @@ const DEFAULTS = {
   httpWait: 10000,
   pollAfter: 3,
   pollTimeout: 5000,
+  maxUploads: 3,
   withCredentials: false,
   lifecycle: true,
   WebSocket: undefined,
@@ -114,14 +118,6 @@ function refusedError(e) {
   const after = e?.retryAfter;
   if (typeof after === 'number' && after >= 0) err.retryAfter = Math.min(after, MAX_DELAY);
   return err;
-}
-
-/** Generates a sid/token: 128 random bits, base64url (PROTOCOL.md §5.3). */
-function newId() {
-  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 /**
@@ -324,6 +320,17 @@ export class Socket extends Emitter {
   /** The long poll in flight. @type {AbortController | null} */
   #poller = null;
 
+  // uploads
+  /** Aborted by `disconnect()`. */
+  #uploadStop = new AbortController();
+  /** Aborted when the connection is found dead. */
+  #uploadNetwork = new AbortController();
+  #uploadsActive = 0;
+  /** Uploads waiting for their turn. @type {(() => void)[]} */
+  #uploadQueue = [];
+  /** Uploads waiting for a session or for the end of a backoff. @type {Set<() => void>} */
+  #uploadWaiters = new Set();
+
   // API state
   /** @type {Function[]} */
   #any = [];
@@ -419,6 +426,7 @@ export class Socket extends Emitter {
    */
   probe() {
     if (!this.#active || this.#frozen) return;
+    this.#wakeUploads();
     if (!this.#ws) {
       // The clock, not only the timers: they may stand still while the device sleeps.
       const now = Date.now();
@@ -549,6 +557,10 @@ export class Socket extends Emitter {
     if (wasWs) {
       this.#via = null;
       this.connected = false;
+      if (reason === 'ping timeout') {
+        this.#uploadNetwork.abort();
+        this.#uploadNetwork = new AbortController();
+      }
     } else if (!wasWelcomed) this.#onWsAttemptFailed();
     const failed = !wasWs && !wasWelcomed && this.#active && !this.connected;
     this.#scheduleReconnect(immediate || (wasWs && reason === 'transport replaced'));
@@ -745,6 +757,7 @@ export class Socket extends Emitter {
     this.#via = via;
     this.connected = true;
     this.id = this.#publicId;
+    this.#wakeUploads();
     if (was) return;
     this.recovered = restored && this.#connectedOnce;
     this.lostReason = this.recovered ? undefined : this.#lostPending;
@@ -776,7 +789,10 @@ export class Socket extends Emitter {
     this.#token = w.token;
     this.#publicId = w.id;
     this.#create = false;
-    this.#established = true;
+    if (!this.#established) {
+      this.#established = true;
+      this.#wakeUploads();
+    }
     if (w.pingInterval > 0) this.#pingInterval = w.pingInterval;
     if (w.pingTimeout > 0) this.#pingTimeout = w.pingTimeout;
     if (w.maxPayload > 0) this.#maxPayload = w.maxPayload;
@@ -1553,6 +1569,8 @@ export class Socket extends Emitter {
   /** Forgets the session completely (explicit disconnect). */
   #endSession() {
     this.#epoch++;
+    this.#uploadStop.abort(new SessionLostError());
+    this.#uploadStop = new AbortController();
     this.#stopHttp();
     this.#lostPending = undefined;
     this.lostReason = undefined;
@@ -1617,6 +1635,67 @@ export class Socket extends Emitter {
       this.#kickHttp();
     }
     return seq;
+  }
+
+  // ---------------------------------------------------------------- uploads
+
+  /**
+   * Sends a file: a `Blob` / `File` of any size, or bytes. It goes in parts over HTTP next to the messages, is
+   * continued after a lost connection or session, and is limited only by the server (PROTOCOL.md §3.4). Several
+   * uploads at a time wait for each other beyond `maxUploads`.
+   * @param {string} name of the handler (`io.handleUpload(name, ...)`)
+   * @param {Blob | ArrayBuffer | ArrayBufferView | string} data
+   * @param {import('./upload.js').UploadParams} [params]
+   * @returns {Promise<any> & { id: string }} resolves with the result of the handler. Rejects with RemoteError
+   *   (refused or failed), SessionLostError (`disconnect()`), or the reason of `params.signal`. `id`: pass it to
+   *   continue the upload after a reload of the page
+   */
+  upload(name, data, params = {}) {
+    if (!this.#opts.http || typeof globalThis.fetch !== 'function') throw new Error('uploads need the HTTP transport');
+    const url = new URL(this.#httpUrl);
+    url.searchParams.set('upload', '1');
+    const { signal } = this.#uploadStop;
+    /** @type {import('./upload.js').UploadLink} */
+    const link = {
+      url: url.toString(),
+      credentials: this.#opts.withCredentials ? 'include' : 'same-origin',
+      signal,
+      network: () => this.#uploadNetwork.signal,
+      session: async () => {
+        while (!this.#established) await new Promise((resolve) => this.#uploadWaiters.add(() => resolve(undefined)));
+        return { sid: /** @type {string} */ (this.#sid), token: /** @type {string} */ (this.#token) };
+      },
+      pause: (attempt) => new Promise((resolve) => {
+        const end = () => {
+          clearTimeout(timer);
+          this.#uploadWaiters.delete(end);
+          resolve(undefined);
+        };
+        const timer = setTimeout(end, this.#backoff(attempt));
+        this.#uploadWaiters.add(end);
+      }),
+    };
+    return startUpload(link, name, data, { ...params, turn: () => this.#uploadTurn() });
+  }
+
+  /** @returns {Promise<() => void>} waits for a free place; call the result to give it back */
+  async #uploadTurn() {
+    if (this.#uploadsActive >= this.#opts.maxUploads) {
+      await new Promise((resolve) => this.#uploadQueue.push(() => resolve(undefined)));
+    } else {
+      this.#uploadsActive++;
+    }
+    return () => {
+      const next = this.#uploadQueue.shift();
+      if (next) next(); // gets our place
+      else this.#uploadsActive--;
+    };
+  }
+
+  #wakeUploads() {
+    const waiters = [...this.#uploadWaiters];
+    this.#uploadWaiters.clear();
+    for (const wake of waiters) wake();
   }
 
   /** @param {unknown[]} msg control message */

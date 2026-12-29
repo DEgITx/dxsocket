@@ -294,6 +294,11 @@ export class Server {
     return this;
   }
 
+  handleUpload(name, opts, fn) {
+    this.sockets.handleUpload(name, opts, fn);
+    return this;
+  }
+
   emit(event, ...args) {
     return this.sockets.emit(event, ...args);
   }
@@ -547,6 +552,17 @@ export class Server {
         done();
       }
     }
+  }
+
+  /**
+   * @internal
+   * @param {string} sid
+   * @param {string} token
+   * @returns {Session | null}
+   */
+  _findSession(sid, token) {
+    const session = this.#sessions.get(sid);
+    return session && safeEqual(session.token, token) ? session : null;
   }
 
   /**
