@@ -38,7 +38,7 @@ export interface ServerOptions {
    * session (`buffer overflow`); the client is told explicitly.
    */
   maxBufferedMessages?: number;
-  /** Per-session limit of unacknowledged outbound bytes, default max(16 MiB, maxPayload). */
+  /** Per-session limit of unacknowledged outbound bytes, default max(16 MiB, 4 × maxPayload). */
   maxBufferedBytes?: number;
   /** Max ms before acknowledging received messages, default 200. */
   ackDelay?: number;

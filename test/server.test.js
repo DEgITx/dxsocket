@@ -585,3 +585,17 @@ describe('sessions that were never created', () => {
     assert.equal(env.io.sockets.rooms.size, 0);
   });
 });
+
+describe('default limits', () => {
+  test('several replies near maxPayload fit in the outbound buffer', async () => {
+    await setup({ maxPayload: 6 * 1024 * 1024 });
+    const big = 'x'.repeat(5.9 * 1024 * 1024);
+    env.io.handle('big', () => big);
+    const { c } = await client();
+    for (let i = 1; i <= 3; i++) c.send([T.REQUEST, i, 'big']);
+    for (let i = 1; i <= 3; i++) {
+      const m = await c.next({ timeout: 5000 });
+      assert.deepEqual([m[0], m[2], m[3]?.length], [T.REPLY, i, big.length]);
+    }
+  });
+});

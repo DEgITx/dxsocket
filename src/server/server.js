@@ -30,7 +30,7 @@ import { parseHello } from './hello.js';
  * @property {number} [maxPayload] max size of one message in bytes, default 1 MiB
  * @property {number} [maxBufferedMessages] per-session outbound buffer limit (unacknowledged
  *   messages), default 10000. Exceeding it ends the session (`buffer overflow`)
- * @property {number} [maxBufferedBytes] per-session outbound buffer limit, default max(16 MiB, maxPayload)
+ * @property {number} [maxBufferedBytes] per-session outbound buffer limit, default max(16 MiB, 4 × maxPayload)
  * @property {number} [ackDelay] max ms before acknowledging received messages, default 200
  * @property {number} [ackThreshold] acknowledge at once after this many messages, default 64
  * @property {(req: import('node:http').IncomingMessage) => boolean | Promise<boolean>} [allowRequest]
@@ -138,7 +138,7 @@ export class Server {
     }
     const o = { ...DEFAULTS, ...opts };
     o.path = '/' + o.path.replace(/^\/+|\/+$/g, '');
-    if (!o.maxBufferedBytes) o.maxBufferedBytes = Math.max(16 * 1024 * 1024, o.maxPayload);
+    if (!o.maxBufferedBytes) o.maxBufferedBytes = Math.max(16 * 1024 * 1024, 4 * o.maxPayload);
     if (!o.httpWaitMax) o.httpWaitMax = Math.min(30000, o.pingInterval);
     this.opts = /** @type {Required<ServerOptions>} */ (o);
     this.sockets = this.of('/');

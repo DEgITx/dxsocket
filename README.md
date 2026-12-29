@@ -239,7 +239,7 @@ Server (`new Server(httpServer, options)`) — see [types/server.d.ts](types/ser
 | `pingInterval` / `pingTimeout` | 25000 / 20000 | heartbeat, ms |
 | `sessionTimeout` | 120000 | how long a session waits for its client, ms |
 | `maxPayload` | 1 MiB | max message size |
-| `maxBufferedMessages` / `maxBufferedBytes` | 10000 / 16 MiB | unacknowledged messages per session; exceeding them ends the session |
+| `maxBufferedMessages` / `maxBufferedBytes` | 10000 / max(16 MiB, 4 × `maxPayload`) | unacknowledged messages per session; exceeding them ends the session |
 | `cors` | off | `{ origin, credentials }` for cross-origin HTTP transport |
 | `allowRequest` | — | `(req) => boolean \| Promise<boolean>`, e.g. an Origin check |
 | `onError` | `console.error` | errors thrown by your handlers |

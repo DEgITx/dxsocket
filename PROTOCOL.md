@@ -479,7 +479,8 @@ messages across transports.
 ### 6.6 Buffer limits
 
 - **Server**: per-session outbound buffer limit (implementation defaults: 10 000 messages and
-  `max(16 MiB, maxPayload)`). When exceeded the session can no longer guarantee delivery and is
+  `max(16 MiB, 4 · maxPayload)`, so that several large messages in a row fit). When exceeded the
+  session can no longer guarantee delivery and is
   terminated: `CLOSE` code 3 if a WebSocket is attached, otherwise the session is dropped and the
   next resume gets `reason: "overflow"`.
 - **Client**: when its outbound buffer is full (defaults: 10 000 messages, 64 MiB), new emits fail
