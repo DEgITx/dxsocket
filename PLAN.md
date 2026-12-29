@@ -186,8 +186,13 @@ goes into the library.
       stopping after a session loss, late answers crossing sessions, several sessions with one `sid`.
 - [ ] Soak: add session losses (server restarts, expiry), `auth` middlewares and slow handlers; it only
       covers a single surviving session per client now.
-- [ ] From the same review: `maxBufferedBytes` default too small for several messages near
-      `maxPayload`; byte limit for held HTTP messages; limit on WebSocket fragments per message; an
+- [x] After 1.0.0, before the Talkvio migration: sockets refused or gone during middlewares stayed in their
+      rooms; byte limit for held HTTP messages; `maxBufferedBytes` default too small for several messages
+      near `maxPayload`; events for `handle()`; long polling when the WebSocket handshake hangs; slow
+      requests delaying the other answers of their HTTP batch; the same messages downloaded several times
+      over HTTP; endless attempts with `reconnection: false`; temporary refusals; late final refusals;
+      middlewares that never call `next()`.
+- [ ] From the same review: limit on WebSocket fragments per message; an
       Origin option for both transports (cross-site `text/plain` POSTs run with cookies).
 
 ## Stage 7 — Release 1.0
