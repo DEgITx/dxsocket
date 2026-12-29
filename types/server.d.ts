@@ -31,6 +31,11 @@ export interface ServerOptions {
   sessionTimeout?: number;
   /** ms to wait for HELLO on a new transport, default 10000. */
   connectTimeout?: number;
+  /**
+   * ms the middlewares of a new session may take together, default 15000. Then the client is refused
+   * with a temporary error and tries again, and `onError` is called. `Infinity` turns this off.
+   */
+  middlewareTimeout?: number;
   /** Max size of one message in bytes, default 1 MiB. */
   maxPayload?: number;
   /**

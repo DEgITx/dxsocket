@@ -231,7 +231,7 @@ io.use(async (socket, next) => {
 ```
 
 The usual backoff is added to `retryAfter`, so that clients refused together do not all come back at the same
-moment.
+moment. A middleware that never calls `next()` is a temporary refusal after `middlewareTimeout`.
 
 ### Transports and mobile
 
@@ -256,6 +256,7 @@ Server (`new Server(httpServer, options)`) — see [types/server.d.ts](types/ser
 | `path` | `/dxsocket` | endpoint path |
 | `pingInterval` / `pingTimeout` | 25000 / 20000 | heartbeat, ms |
 | `sessionTimeout` | 120000 | how long a session waits for its client, ms |
+| `middlewareTimeout` | 15000 | ms the middlewares of a new session may take; then the client is refused temporarily and tries again |
 | `maxPayload` | 1 MiB | max message size |
 | `maxBufferedMessages` / `maxBufferedBytes` | 10000 / max(16 MiB, 4 × `maxPayload`) | unacknowledged messages per session; exceeding them ends the session |
 | `cors` | off | `{ origin, credentials }` for cross-origin HTTP transport |

@@ -8,6 +8,8 @@
   the client keeps its session ids and buffered messages and tries again after that time plus the usual
   backoff. Any refusal used to stop it for good. Messages refused over HTTP do not count as transmitted. An
   overflow of the outbound buffer while a middleware is running is a temporary refusal too.
+- **`middlewareTimeout`** (server, 15 s). A middleware that never called `next()` locked its client out for
+  good and kept its socket in the rooms it had joined. It is now a temporary refusal.
 - **`pollTimeout`** (client, 5 s). A WebSocket handshake that hangs without an error delayed long polling by
   up to three connection timeouts (a minute).
 - An event sent to a name that only has a `handle()` handler was silently ignored. It now runs the

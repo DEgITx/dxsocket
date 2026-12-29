@@ -44,7 +44,8 @@ export class Namespace extends Emitter {
   /**
    * Adds a connection middleware. It runs once per session, before "connection".
    * Calling `next(err)` refuses the client: it receives `connect_error` with `err.message` and
-   * `err.data`, and tries again by itself only if there is `err.retryAfter` (ms).
+   * `err.data`, and tries again by itself only if there is `err.retryAfter` (ms). A middleware that
+   * takes longer than `middlewareTimeout` is a temporary refusal.
    * @param {Middleware} fn
    * @returns {this}
    */
@@ -140,14 +141,24 @@ export class Namespace extends Emitter {
   _runMiddlewares(socket) {
     const list = this.#middlewares;
     if (list.length === 0) return Promise.resolve();
+    const ms = this.server.opts.middlewareTimeout;
     return new Promise((resolve, reject) => {
+      let done = false;
+      /** @type {NodeJS.Timeout | undefined} */
+      let timer;
+      const finish = (err) => {
+        done = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
       const run = (i) => {
-        if (i === list.length) return resolve();
+        if (i === list.length) return finish();
         let called = false;
         const next = (err) => {
-          if (called) return;
+          if (called || done) return;
           called = true;
-          if (err) reject(err);
+          if (err) finish(err);
           else run(i + 1);
         };
         try {
@@ -157,6 +168,13 @@ export class Namespace extends Emitter {
           next(err);
         }
       };
+      if (ms > 0 && Number.isFinite(ms)) {
+        timer = setTimeout(() => {
+          finish(Object.assign(new Error('middleware timeout'), { retryAfter: 0 }));
+          this.server._reportError(new Error(`a middleware has not called next() within ${ms} ms`), socket, 'middleware');
+        }, Math.min(ms, 2 ** 31 - 1));
+        timer.unref();
+      }
       run(0);
     });
   }

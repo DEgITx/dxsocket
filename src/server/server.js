@@ -27,6 +27,8 @@ import { parseHello } from './hello.js';
  * @property {number} [pingTimeout] extra ms of silence before a transport is considered dead, default 20000
  * @property {number} [sessionTimeout] ms a session survives without any transport, default 120000
  * @property {number} [connectTimeout] ms to wait for HELLO on a new transport, default 10000
+ * @property {number} [middlewareTimeout] ms the middlewares of a new session may take together, then the
+ *   client is refused and tries again, default 15000; `Infinity` turns this off
  * @property {number} [maxPayload] max size of one message in bytes, default 1 MiB
  * @property {number} [maxBufferedMessages] per-session outbound buffer limit (unacknowledged
  *   messages), default 10000. Exceeding it ends the session (`buffer overflow`)
@@ -50,6 +52,7 @@ const DEFAULTS = {
   pingTimeout: 20000,
   sessionTimeout: 120000,
   connectTimeout: 10000,
+  middlewareTimeout: 15000, // less than the client's `timeout`, so that it learns the reason
   maxPayload: 1024 * 1024,
   maxBufferedMessages: 10000,
   maxBufferedBytes: 0,

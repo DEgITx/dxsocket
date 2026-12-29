@@ -586,6 +586,43 @@ describe('sessions that were never created', () => {
   });
 });
 
+describe('a middleware that does not call next()', () => {
+  test('is a temporary refusal after middlewareTimeout, and the client can get in later', async () => {
+    await setup({ middlewareTimeout: 80 });
+    let calls = 0;
+    let second = 0;
+    let lateNext;
+    env.io.use((socket, next) => {
+      socket.join('news');
+      if (calls++ === 0) lateNext = next;
+      else next();
+    });
+    env.io.use((socket, next) => { second++; next(); });
+    const hello = { sid: newId(), token: newId(), create: true };
+    const { c } = await client(null);
+    c.send([T.HELLO, hello]);
+    await waitFor(() => lateNext);
+    assert.equal(env.io.sockets.rooms.get('news').size, 1);
+    const other = await client(null); // waits for the first one
+    other.c.send([T.HELLO, hello]);
+    assert.deepEqual(await c.next(), [T.ERROR, { message: 'middleware timeout', retryAfter: 0 }]);
+    assert.equal((await other.c.next())[0], T.WELCOME);
+    assert.match(env.errors.splice(0).map((e) => e.message).join(), /not called next\(\) within 80 ms/);
+    lateNext();
+    await sleep(20);
+    assert.equal(second, 1); // the chain that timed out does not go on
+    assert.equal(env.io.sockets.sockets.size, 1);
+    assert.equal(env.io.sockets.rooms.get('news').size, 1);
+  });
+
+  test('Infinity turns the limit off', async () => {
+    await setup({ middlewareTimeout: Infinity });
+    env.io.use((socket, next) => setTimeout(next, 60));
+    const { welcome } = await client();
+    assert.equal(welcome[0], T.WELCOME);
+  });
+});
+
 describe('overflow while a middleware is running', () => {
   test('is a temporary refusal', async () => {
     await setup({ maxBufferedMessages: 5 });

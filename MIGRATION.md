@@ -69,6 +69,11 @@ A request rejects only with:
 An `emit` without a callback also runs the `io.handle` / `socket.handle` handler of that name (the
 result or a thrown `RemoteError` is ignored), unless there is an `on()` listener for it.
 
+### Middlewares have a time limit
+
+Unlike in socket.io, a middleware that does not call `next()` within `middlewareTimeout` (15 s) refuses the
+client temporarily and is reported to `onError`. Raise it if a middleware legitimately takes longer.
+
 ### Errors travel as errors
 
 Instead of the usual socket.io pattern of acknowledging with an error object:

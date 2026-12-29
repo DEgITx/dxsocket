@@ -250,3 +250,59 @@ test('chaos: temporary refusals, session losses and late HTTP responses: nothing
     await env.close();
   }
 });
+
+test('chaos: middlewares that refuse temporarily or hang', { timeout: 60000 }, async () => {
+  const env = await startServer({ ackDelay: 5, middlewareTimeout: 60 });
+  const proxy = await startProxy(env.port);
+  const seen = { refused: 0, hung: 0 };
+  env.io.use((socket, next) => {
+    socket.join('all');
+    const r = Math.random();
+    if (r < 0.35) {
+      seen.refused++;
+      setTimeout(next, Math.random() * 20, Object.assign(new Error('busy'), { retryAfter: Math.random() * 60 }));
+    } else if (r < 0.55) seen.hung++;
+    else setTimeout(next, Math.random() * 20);
+  });
+  const runs = new Map();
+  env.io.handle('r', (socket, id) => {
+    runs.set(id, (runs.get(id) ?? 0) + 1);
+    return id;
+  });
+  const got = new Map();
+  env.io.on('connection', (socket) => socket.on('e', (c, n) => got.set(c, [...(got.get(c) ?? []), n])));
+  const N = 40;
+  const clients = [];
+  let on = true;
+  const chaos = (async () => {
+    while (on) {
+      await sleep(40 + Math.random() * 120);
+      proxy.kill();
+    }
+  })();
+  try {
+    await Promise.all(Array.from({ length: N }, async (_, c) => {
+      const s = io(`http://127.0.0.1:${proxy.port}`, {
+        reconnectionDelay: 10, reconnectionDelayMax: 40, http: c % 4 !== 0, pollTimeout: 100,
+      });
+      clients.push(s);
+      for (let n = 0; n < 10; n++) {
+        s.emit('e', c, n);
+        assert.equal(await s.request('r', `${c}/${n}`), `${c}/${n}`);
+      }
+    }));
+    for (let c = 0; c < N; c++) assert.deepEqual(got.get(c), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.equal(runs.size, N * 10);
+    assert.ok([...runs.values()].every((r) => r === 1), 'executed once');
+    assert.ok(seen.refused > 0 && seen.hung > 0, JSON.stringify(seen));
+    assert.equal(env.io.sockets.sockets.size, N);
+    await sleep(150); // the middlewares still running for abandoned transports
+    assert.equal(env.io.sockets.rooms.get('all').size, N);
+  } finally {
+    on = false;
+    await chaos;
+    for (const s of clients) s.disconnect();
+    await proxy.close();
+    await env.close();
+  }
+});

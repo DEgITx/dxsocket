@@ -306,6 +306,8 @@ closes the transport with code `4403` after sending it.
 - For the same reason a final refusal is out of date if a `WELCOME` for the same session arrived over the
   other transport, or in another HTTP response, after the refused `HELLO` was sent: the client keeps the
   session and tries that transport again.
+- The server SHOULD limit the time a middleware may take and refuse the client with a temporary `ERROR`
+  then: other `HELLO`s with the same `sid` wait for the first one (§5.3).
 
 ### 4.4 EVENT (2)
 

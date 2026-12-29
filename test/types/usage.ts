@@ -5,7 +5,7 @@ import { Server, RemoteError, type Socket as ServerSocket, type Middleware } fro
 import io, { Socket, SessionLostError, TimeoutError, type ClientOptions } from 'dxsocket/client';
 
 const http = createServer();
-const server = new Server(http, { pingInterval: 10000, cors: { origin: ['https://a.example'], credentials: true } });
+const server = new Server(http, { pingInterval: 10000, middlewareTimeout: 5000, cors: { origin: ['https://a.example'], credentials: true } });
 const auth: Middleware = async (socket, next) => {
   if (!socket.handshake.auth?.token) return next(Object.assign(new Error('no token'), { data: { code: 401 } }));
   socket.data.user = { id: 1 };
