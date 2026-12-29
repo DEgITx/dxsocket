@@ -490,6 +490,51 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
   const serverSockets = () => [...env.io.sockets.sockets.values()];
   const cut = () => { for (const x of serverSockets()) x._session.ws?.terminate(); };
 
+  test('reconnection: false: gives up when neither transport works', async () => {
+    globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
+    env = await startServer();
+    const s = client({ WebSocket: Stuck, reconnection: false, pollTimeout: 30, timeout: 150 });
+    await sleep(100);
+    assert.equal(s.active, true); // the WebSocket is still being tried
+    await waitFor(() => !s.active);
+    // connect() starts over
+    globalThis.fetch = realFetch;
+    s.connect();
+    await waitFor(() => s.connected);
+    assert.equal(s.transport, 'http');
+  });
+
+  test('reconnection: false: stays connected while long polling works, gives up when it is lost', async () => {
+    env = await startServer({ ackDelay: 10 });
+    const s = client({ WebSocket: Stuck, reconnection: false, pollTimeout: 30, timeout: 150 });
+    await waitFor(() => s.connected);
+    await sleep(300); // the WebSocket has timed out
+    assert.equal(s.connected, true);
+    assert.equal(s.active, true);
+    let reason;
+    s.on('disconnect', (r) => (reason = r));
+    globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
+    env.io.emit('wake'); // ends the poll in flight
+    await waitFor(() => !s.active);
+    assert.equal(s.connected, false);
+    assert.equal(reason, 'transport error');
+  });
+
+  test('reconnectionAttempts are available again after the loss of long polling', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let opened = 0;
+    class Blocked extends BlockedWebSocket { constructor(...a) { super(...a); opened++; } }
+    const s = client({ WebSocket: Blocked, pollAfter: 1, reconnectionAttempts: 2 });
+    await waitFor(() => s.connected && opened === 3);
+    await sleep(60);
+    assert.equal(opened, 3);
+    globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
+    env.io.emit('wake');
+    await waitFor(() => !s.active); // both transports are down
+    assert.equal(s.connected, false);
+    assert.equal(opened, 5);
+  });
+
   test('httpWait: 0 does not make the client poll without a pause', async () => {
     env = await startServer({ ackDelay: 10 });
     env.io.handle('slow', async () => { await sleep(300); return 1; });
@@ -521,6 +566,31 @@ describe('refusals, polls and giving up', { timeout: 15000 }, () => {
     const t0 = Date.now();
     assert.equal(await s.request('fast'), 1);
     assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
+  });
+
+  test('a session closed by the server during long polling makes the attempts available again', async () => {
+    env = await startServer({ ackDelay: 10 });
+    let opened = 0;
+    class Blocked extends BlockedWebSocket { constructor(...a) { super(...a); opened++; } }
+    const s = client({
+      WebSocket: Blocked, pollAfter: 1, reconnectionAttempts: 3,
+      reconnectionDelay: 500, reconnectionDelayMax: 500, randomizationFactor: 0,
+    });
+    await waitFor(() => s.connected && opened === 4);
+    await sleep(60);
+    let reason;
+    s.on('disconnect', (r) => (reason = r));
+    serverSockets()[0]._session.terminate(3, 'buffer overflow', 'overflow');
+    await waitFor(() => reason);
+    assert.equal(reason, 'buffer overflow');
+    let failures = 0;
+    globalThis.fetch = async (...a) => {
+      if (failures++ === 0) throw new TypeError('fetch failed');
+      return realFetch(...a);
+    };
+    await waitFor(() => s.connected);
+    assert.ok(failures >= 2);
+    assert.ok(opened > 4);
   });
 
   for (const mode of ['answers', 'events before long polling', 'long polling']) {

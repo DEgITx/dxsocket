@@ -23,6 +23,9 @@
   max(16 MiB, 4 × `maxPayload`) by default.
 - HTTP transport: messages that did not fit in one response (`WELCOME.more`) were downloaded several times
   by parallel requests. One poll at a time fetches them now.
+- With `reconnection: false` or `reconnectionAttempts` used up, a client whose long polling did not work
+  either kept trying forever. It now becomes inactive. After the loss of a connection, also of long polling,
+  all attempts are available again.
 
 ## 1.0.0 — 2026-12-29
 

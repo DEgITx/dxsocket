@@ -255,7 +255,7 @@ Client (`io(url, options)`) — see [types/client.d.ts](types/client.d.ts):
 | `auth` | — | object or (async) function, sent on every connection attempt and with every HTTP request |
 | `query` | — | extra URL query parameters |
 | `autoConnect` | `true` | |
-| `reconnection`, `reconnectionAttempts` | `true`, `Infinity` | |
+| `reconnection`, `reconnectionAttempts` | `true`, `Infinity` | WebSocket attempts; when they are used up, the client stays connected only while long polling works |
 | `reconnectionDelay` / `reconnectionDelayMax` / `randomizationFactor` | 1000 / 5000 / 0.5 | backoff |
 | `http` | `true` | HTTP transport before the WebSocket and as fallback |
 | `pollAfter` | 3 | failed WebSocket attempts before long polling |

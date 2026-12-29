@@ -550,11 +550,10 @@ export class Socket extends Emitter {
   #scheduleReconnect(immediate) {
     this.#clearReconnect();
     if (!this.#active || this.#frozen) return;
-    if (!this.#opts.reconnection || this.#attempts >= this.#opts.reconnectionAttempts) {
-      if (this.#pollMode) return; // long polling keeps the client connected
-      this.#active = false;
-      this.#listen(false);
-      this.#stopPollTimer();
+    if (this.#exhausted()) {
+      // Long polling keeps the client connected, or is about to: its next failure decides.
+      if (this.#pollMode && (this.#via === 'http' || this.#poller || this.#httpFailures === 0)) return;
+      this.#giveUp();
       return;
     }
     const n = this.#attempts++;
@@ -563,6 +562,21 @@ export class Socket extends Emitter {
       this.#reconnectTimer = null;
       if (this.#active && !this.#ws) this.#open();
     }, delay);
+  }
+
+  /** Whether no more attempts to open the WebSocket are allowed. */
+  #exhausted() {
+    return !this.#opts.reconnection || this.#attempts >= this.#opts.reconnectionAttempts;
+  }
+
+  /** Stops trying to connect, until `connect()`. The session and the buffer are kept. */
+  #giveUp() {
+    this.#active = false;
+    this.#listen(false);
+    this.#stopPollTimer();
+    this.#clearHttpRetry();
+    this.#pollMode = false;
+    this.#httpFailures = 0;
   }
 
   /** @param {number} attempt */
@@ -759,7 +773,10 @@ export class Socket extends Emitter {
     this.#sid = this.#token = null;
     this.#ensureIds();
     if (this.#pollMode) this.#httpRetryAfter(this.#backoff(0)); // long polling reconnects by itself
-    if (wasConnected) this.#lifecycle('disconnect', reason || 'io server disconnect');
+    if (wasConnected) {
+      this.#attempts = 0; // as after any other loss of a connection
+      this.#lifecycle('disconnect', reason || 'io server disconnect');
+    }
     this.#scheduleReconnect(false);
   }
 
@@ -1141,26 +1158,50 @@ export class Socket extends Emitter {
   #onHttpFailure() {
     this.#httpFailures++;
     if (this.#via === 'http' && this.#httpFailures >= 2) {
-      this.#via = null;
-      this.connected = false;
-      this.#lifecycle('disconnect', 'transport error');
+      const epoch = this.#epoch;
+      this.#httpDisconnected('transport error');
+      if (epoch !== this.#epoch) return; // disconnect() in the handler
     }
+    // Neither transport works and the WebSocket is not going to be tried again.
+    if (this.#pollMode && !this.connected && !this.#frozen && !this.#ws && !this.#reconnectTimer &&
+        !this.#poller && this.#exhausted()) this.#giveUp();
+    if (!this.#active) return;
     const n = Math.min(this.#httpFailures, 5);
     this.#httpRetryAfter(Math.min(5000, 250 * 2 ** n) * (1 - Math.random() * 0.5));
+  }
+
+  /**
+   * The connection by long polling is lost.
+   * @param {string} reason
+   */
+  #httpDisconnected(reason) {
+    this.#via = null;
+    this.connected = false;
+    if (!this.#ws && !this.#reconnectTimer) {
+      // The WebSocket was given up because polling worked. As after the loss of a WebSocket, all
+      // attempts are available again.
+      this.#attempts = 0;
+      this.#scheduleReconnect(false);
+    }
+    this.#lifecycle('disconnect', reason);
   }
 
   #httpRetryAfter(delay) {
     if (this.#httpRetryTimer) return;
     this.#httpRetryTimer = setTimeout(() => {
-      this.#httpRetryTimer = null;
+      this.#clearHttpRetry();
       this.#kickHttp();
       this.#poll();
     }, delay);
   }
 
-  #retryHttpNow() {
+  #clearHttpRetry() {
     if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
     this.#httpRetryTimer = null;
+  }
+
+  #retryHttpNow() {
+    this.#clearHttpRetry();
     this.#kickHttp();
     this.#poll();
   }
@@ -1169,8 +1210,7 @@ export class Socket extends Emitter {
   #stopHttp() {
     for (const c of this.#httpControllers) c.abort();
     this.#httpControllers.clear();
-    if (this.#httpRetryTimer) clearTimeout(this.#httpRetryTimer);
-    this.#httpRetryTimer = null;
+    this.#clearHttpRetry();
     this.#more = false;
     this.#stopPollTimer();
     this.#pollMode = false;
