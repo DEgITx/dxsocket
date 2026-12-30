@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 — 2026-12-30
+
+### Added
+
+- **`socket.pause()` / `socket.resume()`** (client): gives up the connection and keeps the session while nobody
+  looks at the application, so that heartbeats do not drain the battery of a phone. Work in progress is
+  finished first; messages sent during the pause go over HTTP.
+
 ## 1.1.0 — 2026-12-30
 
 ### Added

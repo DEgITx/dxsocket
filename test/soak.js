@@ -180,7 +180,13 @@ const chaos = (async () => {
     if (r < 0.45) proxy.kill(0.1 + Math.random() * 0.4);
     else if (r < 0.75) proxy.stall(200 + Math.random() * 2000, 0.2);
     else if (r < 0.9) {
-      for (const c of clients) if (Math.random() < 0.2) c.s.probe();
+      for (const c of clients) {
+        if (Math.random() < 0.2) c.s.probe();
+        if (Math.random() < 0.2) {
+          c.s.pause();
+          setTimeout(() => c.s.resume(), Math.random() * 1000);
+        }
+      }
     } else {
       // everyone offline for a while
       proxy.refuse(true);

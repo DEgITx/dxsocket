@@ -279,6 +279,10 @@ moment. A middleware that never calls `next()` is a temporary refusal after `mid
   changes (`online`), the client sends a probe and reconnects at once if the connection is dead
   instead of waiting for the heartbeat. Native wrappers (WebView, Capacitor, Electron) can call
   `socket.probe()` when the app returns to the foreground.
+- **Sleeping.** An open connection costs a phone battery even when nothing happens: every heartbeat turns
+  the radio on. An app in the background can call `socket.pause()`: the client finishes what it is doing,
+  gives up the connection and keeps the session. `socket.resume()` connects at once and receives what has
+  been waiting (within `sessionTimeout`; later it is a new session).
 - Use `http: false` to use the WebSocket only.
 
 ## Options

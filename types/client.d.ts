@@ -122,7 +122,7 @@ export class Socket extends Emitter {
    * goes for `disconnect`.
    */
   on(event: 'connect_error', fn: (err: Error & { data?: unknown; retryAfter?: number }) => void): this;
-  /** The transport went away (`transport close`, `ping timeout`, ...) or the session ended (`io server disconnect`, `io client disconnect`, `session lost`). */
+  /** The transport went away (`transport close`, `ping timeout`, `paused`, ...) or the session ended (`io server disconnect`, `io client disconnect`, `session lost`). */
   on(event: 'disconnect', fn: (reason: string) => void): this;
   /** Incoming event; the last argument is an ack callback when the server sent a request. */
   on(event: string, fn: (...args: any[]) => void): this;
@@ -144,6 +144,15 @@ export class Socket extends Emitter {
    * again before `retryAfter` has passed.
    */
   probe(): void;
+  /**
+   * Gives up the connection and keeps the session, to save the battery while nobody looks at the
+   * application (a phone app in the background). `disconnect` comes with the reason `paused`. Work in
+   * progress is finished first, and what is sent during the pause is delivered too. Events of the
+   * server wait for `resume()`, at most `sessionTimeout`: after that the session is lost.
+   */
+  pause(): void;
+  /** Ends `pause()`: connects at once and receives what has been waiting. */
+  resume(): void;
 
   /**
    * Sends an event. With a trailing function it becomes a request; the function gets the reply

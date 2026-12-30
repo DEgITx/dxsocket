@@ -57,6 +57,8 @@ s.timeout(5000).request<{ page: number }>('posts.list', 1)
   });
 s.emit('chat', 'hi').volatile.emit('typing');
 s.probe();
+s.pause();
+s.resume();
 const up = s.upload<{ path: string }>('photo', new Blob(['x']), {
   meta: { limit: 5 }, onProgress: (loaded, total) => console.log(loaded / total), signal: new AbortController().signal,
 });

@@ -286,6 +286,9 @@ export class Socket extends Emitter {
   #attempts = 0;
   #wsFailures = 0;
   #frozen = false;
+  /** `pause()` was called. */
+  #paused = false;
+  #restQueued = false;
   #listening = false;
 
   /** Number of WELCOMEs over a WebSocket, to notice one that came during an HTTP request. */
@@ -380,6 +383,7 @@ export class Socket extends Emitter {
   connect() {
     if (this.#active) return this;
     this.#active = true;
+    this.#paused = false;
     this.#attempts = 0;
     this.#wsFailures = 0;
     this.#listen(true);
@@ -425,7 +429,7 @@ export class Socket extends Emitter {
    * when the app returns to the foreground or the network changes.
    */
   probe() {
-    if (!this.#active || this.#frozen) return;
+    if (!this.#active || this.#frozen || this.#resting()) return;
     this.#wakeUploads();
     if (!this.#ws) {
       // The clock, not only the timers: they may stand still while the device sleeps.
@@ -442,6 +446,58 @@ export class Socket extends Emitter {
       this.#probeTimer = null;
       if (this.#lastRecvAt < since) this.#transportLost('ping timeout', true);
     }, this.#opts.probeTimeout);
+  }
+
+  /**
+   * For an application that nobody looks at (a phone app in the background): gives up the connection, which
+   * costs battery even when nothing happens, and keeps the session. What the server sends meanwhile waits
+   * for `resume()`, at most `sessionTimeout`; after that the session is lost.
+   * Work in progress is finished first: the connection stays while messages are not delivered, requests are
+   * not answered or files are being uploaded. Messages sent during the pause are delivered too.
+   */
+  pause() {
+    if (!this.#active || this.#paused) return;
+    this.#paused = true;
+    this.#restSoon();
+  }
+
+  /** Ends `pause()`: connects at once and receives what has been waiting. */
+  resume() {
+    if (!this.#paused) return;
+    this.#paused = false;
+    this.#attempts = 0;
+    this.probe();
+  }
+
+  /** Paused with nothing left to do: no transport is needed. */
+  #resting() {
+    return this.#paused && this.#outHead === this.#out.length && this.#pending.size === 0 &&
+      this.#uploadsActive === 0;
+  }
+
+  /** Gives up the connection during a pause, once the code that has finished the last work has run. */
+  #restSoon() {
+    if (!this.#paused || this.#restQueued) return;
+    this.#restQueued = true;
+    queueMicrotask(() => {
+      this.#restQueued = false;
+      if (!this.#active || !this.#resting()) return;
+      if (!this.#reconnectRefused) this.#clearReconnect(); // `retryAfter` still applies after the pause
+      this.#stopPollTimer();
+      this.#releasePoll();
+      this.#flushAck(); // or the server would send it all again
+      this.#dropTransport(WsCode.NORMAL);
+      const wasConnected = this.connected;
+      this.#via = null;
+      this.connected = false;
+      if (wasConnected) this.#lifecycle('disconnect', 'paused');
+    });
+  }
+
+  /** During a pause HTTP is enough for the work that appears, unless it cannot be used. */
+  #openDuringPause() {
+    if (!this.#paused || !this.#active || this.#frozen || this.#ws || this.#reconnectTimer) return;
+    if (!this.#opts.http || !this.#established) this.#open();
   }
 
   #ensureIds() {
@@ -605,7 +661,7 @@ export class Socket extends Emitter {
    */
   #scheduleReconnect(immediate, minDelay = 0) {
     this.#clearReconnect();
-    if (!this.#active || this.#frozen) return;
+    if (!this.#active || this.#frozen || this.#resting()) return;
     if (this.#exhausted()) {
       // Long polling keeps the client connected, or is about to: its next failure decides.
       if (this.#pollMode && (this.#via === 'http' || this.#poller || this.#httpFailures === 0)) return;
@@ -618,7 +674,7 @@ export class Socket extends Emitter {
     this.#reconnectAt = Date.now() + delay;
     this.#reconnectTimer = setTimeout(() => {
       this.#clearReconnect();
-      if (this.#active && !this.#ws && !this.#frozen) this.#open();
+      if (this.#active && !this.#ws && !this.#frozen && !this.#resting()) this.#open();
     }, delay);
     this.#reconnectRefused = minDelay > 0;
   }
@@ -737,6 +793,7 @@ export class Socket extends Emitter {
       }
     }, period);
     this.#setConnected('websocket', r.restored);
+    this.#restSoon();
   }
 
   /**
@@ -1047,6 +1104,7 @@ export class Socket extends Emitter {
     if (!p) return;
     this.#pending.delete(reqSeq);
     if (p.timer) clearTimeout(p.timer);
+    this.#restSoon();
     try {
       p.cb(err, args);
     } catch (e) {
@@ -1064,7 +1122,7 @@ export class Socket extends Emitter {
   // ---------------------------------------------------------------- HTTP transport
 
   #httpUsable() {
-    return this.#opts.http && this.#active && !this.#frozen && !this.#welcomed &&
+    return this.#opts.http && this.#active && !this.#frozen && !this.#welcomed && !this.#resting() &&
       typeof globalThis.fetch === 'function';
   }
 
@@ -1270,7 +1328,7 @@ export class Socket extends Emitter {
     this.#httpWelcomes++;
     this.#endRefusal(); // before the entries can be sent again
     for (const e of entries) e.inFlight = false;
-    if (this.#pollMode && !this.#welcomed && this.#active) {
+    if (this.#pollMode && !this.#welcomed && this.#active && !this.#paused) {
       const epoch = this.#epoch;
       this.#setConnected('http', r.restored);
       if (epoch !== this.#epoch) return true; // disconnect() in a handler
@@ -1468,6 +1526,7 @@ export class Socket extends Emitter {
       head = 0;
     }
     this.#outHead = head;
+    this.#restSoon();
   }
 
   /** @param {OutEntry} e */
@@ -1632,6 +1691,7 @@ export class Socket extends Emitter {
       this.#ws.send(data);
       entry.sent = true;
     } else {
+      this.#openDuringPause();
       this.#kickHttp();
     }
     return seq;
@@ -1684,11 +1744,13 @@ export class Socket extends Emitter {
       await new Promise((resolve) => this.#uploadQueue.push(() => resolve(undefined)));
     } else {
       this.#uploadsActive++;
+      this.#openDuringPause();
     }
     return () => {
       const next = this.#uploadQueue.shift();
       if (next) next(); // gets our place
       else this.#uploadsActive--;
+      this.#restSoon();
     };
   }
 
@@ -1848,6 +1910,7 @@ export class Socket extends Emitter {
       p.timer = setTimeout(() => {
         if (this.#pending.get(p.seq) !== p) return;
         this.#pending.delete(p.seq);
+        this.#restSoon();
         cb(new TimeoutError());
       }, timeout);
     }

@@ -25,7 +25,10 @@ test('chaos: random kills and stalls during bidirectional streams', { timeout: 6
 test('chaos: flaky WebSocket, traffic mixed with HTTP and long polling', { timeout: 60000 }, () =>
   runChaos({ flakyWs: true }));
 
-async function runChaos({ flakyWs }) {
+test('chaos: an application that goes to the background and comes back all the time', { timeout: 60000 }, () =>
+  runChaos({ flakyWs: false, pauses: true }));
+
+async function runChaos({ flakyWs, pauses = false }) {
   const env = await startServer({ ackDelay: 5, pingInterval: 150, pingTimeout: 150 });
   const proxy = await startProxy(env.port);
   const realFetch = globalThis.fetch;
@@ -76,7 +79,11 @@ async function runChaos({ flakyWs }) {
         if (!chaosOn) break;
         failures++;
         const r = Math.random();
-        if (r < 0.6) proxy.kill();
+        if (pauses && r < 0.6) {
+          s.pause();
+          await sleep(Math.random() * 60);
+          s.resume();
+        } else if (r < 0.6) proxy.kill();
         else if (r < 0.85) proxy.stall(100 + Math.random() * 300);
         else s.probe();
       }

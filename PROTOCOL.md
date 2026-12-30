@@ -631,6 +631,12 @@ batch `[HELLO, CLOSE]` (browsers do not reliably deliver WebSocket frames sent d
 a closing batch for a session that is already gone is harmless, §3.3). When the page goes to bfcache (`persisted == true`) it SHOULD only close the
 WebSocket and resume on `pageshow`.
 
+**Sleeping.** A client that nobody looks at (a phone app in the background) SHOULD NOT keep a connection
+only to answer heartbeats: each of them turns the radio on. It may close the WebSocket without `CLOSE`, as
+for bfcache, once nothing is waiting for delivery or for an answer, and resume the session later. What it
+has to send meanwhile goes in single HTTP batches (§3.3), without long polls. The server needs nothing new
+for this: the session is idle and expires after `sessionTimeout`.
+
 ### 8.3 Session lost
 
 The session is lost when a `WELCOME` names a **different `sid`** than the one the client already
