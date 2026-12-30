@@ -36,16 +36,26 @@ export async function startProxy(targetPort) {
     };
     const forward = (from, to, dir) => from.on('data', (d) => {
       if (blackhole || pair.dead) return;
-      bytes[dir] += d.length;
+      const write = (data) => {
+        bytes[dir] += data.length;
+        to.write(data);
+      };
       if (!rate) {
-        to.write(d);
+        write(d);
         return;
       }
       from.pause(); // backpressure: the sender sees a slow network, not a fast proxy
-      setTimeout(() => {
-        if (!pair.dead && !to.destroyed) to.write(d);
-        from.resume();
-      }, (d.length / rate) * 1000);
+      // in small pieces: a slow network is a trickle, not silence followed by a burst
+      const next = (offset) => {
+        if (offset >= d.length) return from.resume();
+        const piece = d.subarray(offset, offset + Math.ceil((rate || d.length) / 20));
+        setTimeout(() => {
+          if (pair.dead || to.destroyed) return;
+          write(piece);
+          next(offset + piece.length);
+        }, rate ? (piece.length / rate) * 1000 : 0);
+      };
+      next(0);
     });
     forward(client, upstream, 'up');
     forward(upstream, client, 'down');
