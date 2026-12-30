@@ -1,6 +1,6 @@
 {
   "name": "dxsocket",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Realtime client/server library with a socket.io-compatible API, reliable exactly-once delivery across reconnects and zero dependencies",
   "type": "module",
   "license": "MIT",
